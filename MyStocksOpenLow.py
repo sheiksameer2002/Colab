@@ -118,11 +118,11 @@ def is_market_open(ist_now=None):
 # ─────────────────────────────────────────
 # CONFIG
 # ─────────────────────────────────────────
-OUTPUT_FILE = f"{BASE_DIR}/1hour_Condition_Met_Stocks.xlsx"
+OUTPUT_FILE = f"{BASE_DIR}/1hour_Condition_Met_1Stocks.xlsx"
 TXT_FILE = f"{BASE_DIR}/matched_stocks1.txt"
 
-LOOKBACK_SESSIONS = 360
-FETCH_CALENDAR_DAYS = 1300
+LOOKBACK_SESSIONS = 160
+FETCH_CALENDAR_DAYS = 300
 EMA_LENGTH = 10
 EMA200_LENGTH = 200          # 200 EMA on daily CLOSE
 SUPERTREND_PERIOD = 14
@@ -143,7 +143,7 @@ STRICT_IF_BELOW_10EMA = False
 
 # only keep rows in the final output whose FinalAcceptedDate falls
 # within this many days of today (rescued by Daily Supertrend if older).
-RECENT_ACCEPTED_LOOKBACK_DAYS = 360
+RECENT_ACCEPTED_LOOKBACK_DAYS = 120
 
 # number of candles (including the FinalAcceptedDate candle itself)
 # used for the Prev5Close and Prev5EMALines columns.

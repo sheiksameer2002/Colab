@@ -382,6 +382,7 @@ def regenerate_chart(name, tf):
         V = [by_date[d][5] for d in dates]
 
         ema10, ema20, ema200 = _ema_list(C, 10), _ema_list(C, 20), _ema_list(C, 200)
+        ema50 = _ema_list(C, 50)
         st_g, st_r = _supertrend_lists(H, L, C, ST_PERIOD, ST_MULT)
 
         start_str = start.strftime("%Y-%m-%d")
@@ -397,7 +398,7 @@ def regenerate_chart(name, tf):
             "candles": [{"o": round(O[i], 2), "h": round(H[i], 2), "l": round(L[i], 2), "c": round(C[i], 2)}
                         for i in range(first, len(dates))],
             "volume": [{"y": V[i], "up": C[i] >= O[i]} for i in range(first, len(dates))],
-            "ema10": ema10[sl], "ema20": ema20[sl], "ema200": ema200[sl],
+            "ema10": ema10[sl], "ema20": ema20[sl], "ema50": ema50[sl], "ema200": ema200[sl],
             "st_green": st_g[sl], "st_red": st_r[sl],
         }
         path = os.path.join(CHART_DIR_1D if tf == "1d" else CHART_DIR_1W, f"{name}.json")
@@ -709,7 +710,7 @@ HTML = r"""
       <button class="step-btn" onclick="stepSize('1w','h',30)">+</button></div>
     <button class="btn-sm" onclick="applyAll('1w')">Apply to all 1W</button>
   </div>
-  <span style="font-size:10px;color:var(--muted)">Each chart ends at its Accepted Date (cyan marker). Use ◀ Prev / Next ▶ on a chart to step one candle at a time and see what happened after (the label shows +N candles after accepted) — your zoom is kept while stepping. The CM / ACC markers and the orange event in the list follow the candle: they switch to whichever event's Acc date has been reached. ⟲ jumps back to the accepted date. ↻ reloads that chart from its saved file (and regenerates it if the file is missing / broken / doesn't reach the accepted date); Shift+↻ forces a fresh re-download (1D = 1 year before the accepted date). 🔄 Refresh View does ↻ for every chart in the current view; ⬇ Re-download View forces fresh data for all of them. The Weekly Line chart follows the 1W chart. Charts render automatically as you scroll (50 rows per page). Search accepts several names separated by comma/space.</span>
+  <span style="font-size:10px;color:var(--muted)">Each chart ends at</span>
 </div>
 
 <div id="colHeader">
@@ -1275,7 +1276,14 @@ function resetAll() {
   }
   setStatus('All visible charts reset to their accepted dates');
 }
-
+function calcEMA(vals, span) {
+  const k = 2 / (span + 1);
+  let e = null;
+  return vals.map((v, i) => {
+    e = e === null ? v : v * k + e * (1 - k);
+    return i >= span - 1 ? +e.toFixed(2) : null;
+  });
+}
 // ── Chart building with lightweight-charts (sliced up to cursor) ──
 function renderChart(id, tf, keepZoom = false) {
   const e = entryMap[id], key = `${id}_${tf}`;
@@ -1330,6 +1338,7 @@ function renderChart(id, tf, keepZoom = false) {
   const ema20Series  = mk(data.ema20,  '#fbbf24', 1);
   const ema10Series  = mk(data.ema10,  '#a5b4fc', 1);
   const ema200Series = mk(data.ema200, '#ffffff', 2);
+  const ema50Series  = mk(data.ema50 || calcEMA(data.candles.map(c => c.c), 50), '#0ea5e9', 1.5);
 
   const stSeriesList = [];
   function addSegments(arr, color) {
