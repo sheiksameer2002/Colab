@@ -8,6 +8,7 @@
 #    current event = latest event whose Acc date has been reached by the cursor candle
 #    NEW global buttons: "🔄 Refresh View" (reload saved files, regenerate if missing/broken) and
 #                        "⬇ Re-download View" (force fresh download for every chart in the current view)
+#v7: fixed EMAs 10 / 20 / 200 + ONE configurable "Custom EMA" (length + source: close/open/high/low) set from the top bar
 import subprocess
 import sys
 import shutil
@@ -248,6 +249,7 @@ compute_summaries()
 #  Data source: Yahoo Finance chart API (NSE symbol + ".NS", falls back to ".BO").
 #  Writes the SAME json layout the dashboard already reads:
 #     times, candles[{o,h,l,c}], volume[{y,up}], ema10, ema20, ema200, st_green, st_red
+#  (the Custom EMA is calculated live in the browser from the candles, so it is NOT stored in the file)
 #  The old file (if any) is kept as <name>.json.bak
 #
 #  v5: for 1D the saved history starts exactly REGEN_BEFORE_ACC_DAYS["1d"] (365) days before the EARLIEST
@@ -382,7 +384,6 @@ def regenerate_chart(name, tf):
         V = [by_date[d][5] for d in dates]
 
         ema10, ema20, ema200 = _ema_list(C, 10), _ema_list(C, 20), _ema_list(C, 200)
-        ema50 = _ema_list(C, 50)
         st_g, st_r = _supertrend_lists(H, L, C, ST_PERIOD, ST_MULT)
 
         start_str = start.strftime("%Y-%m-%d")
@@ -398,7 +399,7 @@ def regenerate_chart(name, tf):
             "candles": [{"o": round(O[i], 2), "h": round(H[i], 2), "l": round(L[i], 2), "c": round(C[i], 2)}
                         for i in range(first, len(dates))],
             "volume": [{"y": V[i], "up": C[i] >= O[i]} for i in range(first, len(dates))],
-            "ema10": ema10[sl], "ema20": ema20[sl], "ema50": ema50[sl], "ema200": ema200[sl],
+            "ema10": ema10[sl], "ema20": ema20[sl], "ema200": ema200[sl],
             "st_green": st_g[sl], "st_red": st_r[sl],
         }
         path = os.path.join(CHART_DIR_1D if tf == "1d" else CHART_DIR_1W, f"{name}.json")
@@ -476,7 +477,8 @@ HTML = r"""
     --info-w:230px; --row-sep:#262626;
   }
   * { box-sizing:border-box; margin:0; padding:0; }
-  html,body { height:100%; background:var(--bg); color:var(--text); font-family:var(--font); font-size:13px; }
+    html,body { min-height:100%; background:var(--bg); color:var(--text); font-family:var(--font); font-size:13px; }
+  body { min-width:max-content; }   /* body now spans the full scroll width, so the sticky View more / empty message can stay in view */
   #topbar {
     position:sticky; top:0; z-index:200; background:var(--surface);
     border-bottom:1px solid var(--border); padding:7px 14px;
@@ -489,8 +491,11 @@ HTML = r"""
     background:#3b2f0f; color:#fbbf24; border:1px solid #78530f; }
   .sort-wrap { display:flex; align-items:center; gap:6px; }
   .sort-wrap label { color:var(--muted); font-size:11px; white-space:nowrap; }
-  #sortSelect, #tradeFilter, #moveFilter, #emaFilter { background:#1a1a1a; color:var(--text); border:1px solid var(--border);
+  #sortSelect, #tradeFilter, #moveFilter, #emaFilter, #customEmaSrc, #customEmaLen { background:#1a1a1a; color:var(--text); border:1px solid var(--border);
     border-radius:6px; padding:4px 8px; font-size:12px; cursor:pointer; outline:none; }
+  #customEmaLen { width:62px; cursor:text; }
+  #customEmaLen:focus { border-color:#38bdf8; }
+  .ema-swatch { display:inline-block; width:16px; height:3px; border-radius:2px; background:#38bdf8; }
   .search-wrap { position:relative; display:flex; align-items:center; }
   #searchInput { background:#1a1a1a; color:var(--text); border:1px solid var(--border);
     border-radius:6px; padding:4px 24px 4px 8px; font-size:12px; width:190px; outline:none; }
@@ -675,6 +680,20 @@ HTML = r"""
     </select>
   </div>
   <div class="sep"></div>
+  <div class="sort-wrap" title="One extra EMA line (sky blue) drawn on every 1D / 1W chart. Change length or source and the charts redraw instantly. 10 / 20 / 200 EMA are always shown.">
+    <span class="ema-swatch"></span>
+    <label style="color:#38bdf8;font-weight:700">Custom EMA:</label>
+    <label>Length</label>
+    <input id="customEmaLen" type="number" min="1" max="500" step="1" value="42"/>
+    <label>Source</label>
+    <select id="customEmaSrc">
+      <option value="c">Close</option>
+      <option value="o">Open</option>
+      <option value="h">High</option>
+      <option value="l">Low</option>
+    </select>
+  </div>
+  <div class="sep"></div>
   <button class="btn btn-load" id="btnLoad1d" onclick="loadAll('1d')">📂 Load 1D</button>
   <button class="btn btn-load" id="btnLoad1w" onclick="loadAll('1w')">📂 Load 1W</button>
   <button class="btn btn-load" id="btnFixBlank" onclick="renderBlankCharts()" title="Draws blank charts; if a chart still can't be drawn (no saved file etc.) it is regenerated and drawn">🧩 Render Blank Charts</button>
@@ -737,6 +756,20 @@ const entryMap = {};
 const eventsByName = {};
 ENTRIES.forEach(e => { (eventsByName[e.name] = eventsByName[e.name] || []).push(e); });
 const curEvent = {};       // row id -> event currently shown on the chart
+
+// ── Custom EMA (v7): ONE configurable EMA, length + source chosen from the top bar ──
+const CUSTOM_EMA_COLOR = '#38bdf8';                      // sky blue
+const SRC_LABEL = { c: 'Close', o: 'Open', h: 'High', l: 'Low' };
+const customEma = { len: 42, src: 'c' };                 // defaults (used only if nothing saved in the browser)
+try {
+  const saved = JSON.parse(localStorage.getItem('customEma') || 'null');
+  if (saved && saved.len >= 1 && saved.len <= 500 && SRC_LABEL[saved.src]) {
+    customEma.len = Math.round(saved.len);
+    customEma.src = saved.src;
+  }
+} catch (err) {}
+document.getElementById('customEmaLen').value = customEma.len;
+document.getElementById('customEmaSrc').value = customEma.src;
 
 // Which event is "current" at the cursor candle?  (v6 – works in both directions)
 //  - at the row's own accepted candle → always the row's own event
@@ -1276,6 +1309,8 @@ function resetAll() {
   }
   setStatus('All visible charts reset to their accepted dates');
 }
+
+// Standard EMA (seeded with the first value, first span-1 points hidden)
 function calcEMA(vals, span) {
   const k = 2 / (span + 1);
   let e = null;
@@ -1284,6 +1319,31 @@ function calcEMA(vals, span) {
     return i >= span - 1 ? +e.toFixed(2) : null;
   });
 }
+
+// Custom EMA: read length + source from the top bar, then redraw every drawn chart (zoom is kept)
+function applyCustomEma() {
+  const lenEl = document.getElementById('customEmaLen');
+  const srcEl = document.getElementById('customEmaSrc');
+  const len = Math.round(Number(lenEl.value));
+  if (!(len >= 1 && len <= 500)) {
+    setStatus('Custom EMA length must be between 1 and 500');
+    lenEl.value = customEma.len;
+    return;
+  }
+  customEma.len = len;
+  customEma.src = srcEl.value;
+  try { localStorage.setItem('customEma', JSON.stringify(customEma)); } catch (err) {}
+  let n = 0;
+  for (const e of shownEntries()) for (const tf of TF_LIST) {
+    const key = `${e.id}_${tf}`;
+    if (chartReg[key] && cursors[key] != null) { renderChart(e.id, tf, true); n++; }
+  }
+  setStatus(`Custom EMA ${customEma.len} (${SRC_LABEL[customEma.src]}) applied to ${n} charts`);
+}
+document.getElementById('customEmaLen').addEventListener('change', applyCustomEma);
+document.getElementById('customEmaLen').addEventListener('keydown', ev => { if (ev.key === 'Enter') applyCustomEma(); });
+document.getElementById('customEmaSrc').addEventListener('change', applyCustomEma);
+
 // ── Chart building with lightweight-charts (sliced up to cursor) ──
 function renderChart(id, tf, keepZoom = false) {
   const e = entryMap[id], key = `${id}_${tf}`;
@@ -1335,10 +1395,12 @@ function renderChart(id, tf, keepZoom = false) {
     s.setData(cleanSeriesData((arr || []).slice(0, n).map((v, i) => ({ time: T[i], value: v })).filter(p => p.value != null)));
     return s;
   };
+  // fixed EMAs (always on)
   const ema20Series  = mk(data.ema20,  '#fbbf24', 1);
   const ema10Series  = mk(data.ema10,  '#a5b4fc', 1);
   const ema200Series = mk(data.ema200, '#ffffff', 2);
-  const ema50Series  = mk(data.ema50 || calcEMA(data.candles.map(c => c.c), 50), '#0ea5e9', 1.5);
+  // custom EMA: length + source come from the top bar, calculated from the candles (full history, then cut at cursor)
+  const customEmaSeries = mk(calcEMA(data.candles.map(c => c[customEma.src]), customEma.len), CUSTOM_EMA_COLOR, 1.5);
 
   const stSeriesList = [];
   function addSegments(arr, color) {
@@ -1402,7 +1464,7 @@ function renderChart(id, tf, keepZoom = false) {
     chart.timeScale().fitContent();
   }
 
-  chartReg[key] = { chart, candleSeries, volSeries, ema20Series, ema10Series, ema200Series, stSeriesList, priceLines, cur };
+  chartReg[key] = { chart, candleSeries, volSeries, ema20Series, ema10Series, ema200Series, customEmaSeries, stSeriesList, priceLines, cur };
 
   // Supertrend direction at the cursor candle
   const g = (data.st_green || [])[cur], r = (data.st_red || [])[cur];

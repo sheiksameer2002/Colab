@@ -1,9 +1,4 @@
-# OPEN-BELOW-PREVIOUS-DAY-LOW CHECKER — YFINANCE + FYERS/NSE FALLBACK
-# gap down 10ema code + 200EMA(close) based acceptance rule
-#   - Gap-down candle BELOW 200EMA  -> accept on first close >= PrevDay High (with tolerance), NO supertrend wait
-#   - Gap-down candle ABOVE 200EMA  -> price condition (with tolerance) AND real daily Supertrend must be GREEN
-#                                      (if price is met while ST is red, wait for the RED -> GREEN flip)
-# Delivery % removed completely.
+
 import os
 import warnings
 
@@ -118,16 +113,21 @@ def is_market_open(ist_now=None):
 # ─────────────────────────────────────────
 # CONFIG
 # ─────────────────────────────────────────
-OUTPUT_FILE = f"{BASE_DIR}/1hour_Condition_Met_1Stocks.xlsx"
+OUTPUT_FILE = f"{BASE_DIR}/1hour_Condition_Met_Stocks.xlsx"
 TXT_FILE = f"{BASE_DIR}/matched_stocks1.txt"
 
-LOOKBACK_SESSIONS = 160
-FETCH_CALENDAR_DAYS = 300
+LOOKBACK_SESSIONS = 360
+FETCH_CALENDAR_DAYS = 1300
 EMA_LENGTH = 10
+EMA50_LENGTH = 50            # 50 EMA on daily LOW (used for the below-200EMA acceptance rule)
 EMA200_LENGTH = 200          # 200 EMA on daily CLOSE
 SUPERTREND_PERIOD = 14
 SUPERTREND_MULTIPLIER = 2
 MAX_WORKERS = 4
+
+# NEW: when the gap-down candle is BELOW 200EMA, the accepted candle must also CLOSE above 50EMA(Low).
+# Set False to go back to the old behaviour (price condition only).
+REQUIRE_ABOVE_50EMA_BELOW_200 = True
 
 # How many recent calendar days to check/backfill via NSE fallback
 FALLBACK_LOOKBACK_DAYS = 15
@@ -143,7 +143,7 @@ STRICT_IF_BELOW_10EMA = False
 
 # only keep rows in the final output whose FinalAcceptedDate falls
 # within this many days of today (rescued by Daily Supertrend if older).
-RECENT_ACCEPTED_LOOKBACK_DAYS = 120
+RECENT_ACCEPTED_LOOKBACK_DAYS = 180
 
 # number of candles (including the FinalAcceptedDate candle itself)
 # used for the Prev5Close and Prev5EMALines columns.
@@ -194,7 +194,6 @@ def fetch_with_retry(func, symbol, max_retries=MAX_RETRIES, base_delay=BASE_BACK
 # STOCK LIST (10 stocks for testing — replace with your full list later)
 # ─────────────────────────────────────────
 YSTOCKS=['AARTIDRUGS.NS','AARTIIND.NS','ACI.NS','ADFFOODS.NS','ADVENZYMES.NS','AEGISVOPAK.NS','AEQUS.NS','AEROENTER.NS','AEROFLEX.NS','AEROPLANE.NS','AFCONS.NS','AGIIL.NS','AHLUCONT.NS','AJMERA.NS','ALEMBICLTD.NS','ALGOQUANT.NS','ANANTAM.NS','ANANTRAJ.NS','ANAWIL.NS','ANDHRAPAP.NS','ANDHRSUGAR.NS','AONESTEELS.NS','APOLLO.NS','APOLLOPIPE.NS','APOLLOTYRE.NS','ARCIL.NS','ARFIN.NS','ARIHANTCAP.NS','ARIS.NS','ARKADE.NS','ARMEE.NS','ARSSBL.NS','ARTEMISMED.NS','ARVIND.NS','ASALCBR.NS','ASHAPURMIN.NS','ASHIKAG.NS','ASHOKA.NS','ASIANENE.NS','AURUM.NS','AVANTEL.NS','AVTNPL.NS','AWL.NS','BAGMANE.NS','BAJAJCON.NS','BALAJITELE.NS','BALMLAWRIE.NS','BALUFORGE.NS','BANSALWIRE.NS','BECTORFOOD.NS','BELRISE.NS','BEPL.NS','BERGEPAINT.NS','BFINVEST.NS','BFUTILITIE.NS','BHAGERIA.NS','BIKAJI.NS','BIOCON.NS','BIRET.NS','BLACKBUCK.NS','BLEL.NS','BLKASHYAP.NS','BLS.NS','BLSE.NS','BLSPOLY.NS','BLUEJET.NS','BLUSPRING.NS','BODALCHEM.NS','BOMDYEING.NS','BONDADA.NS','BOROLTD.NS','BORORENEW.NS','BRIGHOTEL.NS','BSOFT.NS','BUILDPRO.NS','CAMLINFINE.NS','CAMPUS.NS','CANHLIFE.NS','CAPACITE.NS','CAPILLARY.NS','CAPINVIT.NS','CARRARO.NS','CASTROLIND.NS','CCAVENUE.NS','CEIGALL.NS','CELLO.NS','CHAMBLFERT.NS','CIEINDIA.NS','CITIUSINVT.NS','CLSEL.NS','CMPDI.NS','CMRGREEN.NS','CMSINFO.NS','COHANCE.NS','COMSYN.NS','CONCOR.NS','CONCORDBIO.NS','CONFIPET.NS','CORDELIA.NS','CRAMC.NS','CROMPTON.NS','CUPID.NS','DABUR.NS','DALMIASUG.NS','DAMCAPITAL.NS','DBOL.NS','DBREALTY.NS','DCAL.NS','DCXINDIA.NS','DECNGOLD.NS','DEEDEV.NS','DEEPA.NS','DELHIVERY.NS','DELTACORP.NS','DHAMPURSUG.NS','DLINKINDIA.NS','DOLATALGO.NS','DYCL.NS','E2E.NS','EBGNG.NS','EIEL.NS','EIHOTEL.NS','EKC.NS','ELECON.NS','ELECTCAST.NS','ELEVATE.NS','ELLEN.NS','EMAMILTD.NS','EMBDL.NS','EMIL.NS','EMMVEE.NS','EMSLIMITED.NS','EMUDHRA.NS','ENGINERSIN.NS','EPACK.NS','EPACKPEB.NS','EPL.NS','ESTER.NS','EUREKAFORB.NS','EVEREADY.NS','EXIDEIND.NS','FEDDERSHOL.NS','FILATEX.NS','FINPIPE.NS','FIRSTCRY.NS','FIVESTAR.NS','FLAIR.NS','FSL.NS','FUSIONCX.NS','GAEL.NS','GAJA.NS','GALLANTT.NS','GANDHAR.NS','GARUDA.NS','GENESYS.NS','GENUSPOWER.NS','GEOJITFSL.NS','GHCL.NS','GHCLTEXTIL.NS','GICRE.NS','GIPCL.NS','GKENERGY.NS','GKSL.NS','GLASSWALL.NS','GMDCLTD.NS','GNA.NS','GNFC.NS','GODAVARIB.NS','GODIGIT.NS','GOKULAGRO.NS','GOLDIAM.NS','GOODLUCK.NS','GOPAL.NS','GPIL.NS','GPPL.NS','GPTHEALTH.NS','GPTINFRA.NS','GREAVESCOT.NS','GREENLAM.NS','GREENPANEL.NS','GREENPLY.NS','GRMOVER.NS','GSFC.NS','GSPCROP.NS','GSPLTRANS.NS','GUFICBIO.NS','GUJENERGY.NS','GULPOLY.NS','GVPIL.NS','GYFTR.NS','HAPPSTMNDS.NS','HDFIRE.NS','HEGAM.NS','HEIDELBERG.NS','HEMIPROP.NS','HEROMOTORS.NS','HEXT.NS','HFCL.NS','HIKAL.NS','HINDCOPPER.NS','HINDOILEXP.NS','HITECH.NS','HONASA.NS','HUBTOWN.NS','ICICILIFE.NS','IEX.NS','IFCI.NS','IGIL.NS','IGL.NS','IIFLCAPS.NS','IKIO.NS','INDIACEM.NS','INDIAGLYCO.NS','INDOCO.NS','INDRAMEDCO.NS','INDSWFTLAB.NS','INFOBEAN.NS','INOXGREEN.NS','INOXWIND.NS','INTELLECT.NS','IOLCP.NS','IONEXCHANG.NS','IPL.NS','IRCON.NS','IRCTC.NS','ITCHOTELS.NS','ITI.NS','IVALUE.NS','IXIGO.NS','JAGRAN.NS','JAIBALAJI.NS','JAICORPLTD.NS','JAINREC.NS','JAMNAAUTO.NS','JASH.NS','JAYBARMARU.NS','JAYKAY.NS','JAYNECOIND.NS','JGCHEM.NS','JINDALSAW.NS','JKIL.NS','JKLAKSHMI.NS','JKPAPER.NS','JKTYRE.NS','JLHL.NS','JMFINANCIL.NS','JNKINDIA.NS','JSLL.NS','JSWCEMENT.NS','JSWDULUX.NS','JSWINFRA.NS','JTLIND.NS','JUNIPER.NS','JWL.NS','JYOTHYLAB.NS','KALAMANDIR.NS','KANSAINER.NS','KARAMTARA.NS','KCP.NS','KEC.NS','KIRIINDUS.NS','KISSHT.NS','KKCL.NS','KLBRENG-B.NS','KMCSHIL.NS','KNACK.NS','KNRCON.NS','KOPRAN.NS','KPEL.NS','KPITTECH.NS','KRBL.NS','KROSS.NS','KRT.NS','KUSUMGAR.NS','LALITHAA.NS','LAOPALA.NS','LASERPOWER.NS','LATENTVIEW.NS','LCL.NS','LEAPIND.NS','LLOYDSENGG.NS','LLOYDSENT.NS','LOTUSDEV.NS','LTFOODS.NS','LUMINO.NS','LXCHEM.NS','MAHLIFE.NS','MAHLOG.NS','MAHSEAMLES.NS','MANAKCOAT.NS','MANALIPETC.NS','MANINFRA.NS','MANYAVAR.NS','MARATHON.NS','MARINE.NS','MARKSANS.NS','MARSONS.NS','MASTERTR.NS','MBEL.NS','MEDIASSIST.NS','MENONBE.NS','MIDHANI.NS','MILKYMIST.NS','MKJEWELS.NS','MMTC.NS','MOBIKWIK.NS','MOIL.NS','MOL.NS','MOREPENLAB.NS','MOSCHIP.NS','MPIMANIPAL.NS','MRPL.NS','MUKANDLTD.NS','MUNJALAU.NS','MVKAGRO.NS','NACLIND.NS','NATIONALUM.NS','NAVKARCORP.NS','NAVNETEDUL.NS','NAZARA.NS','NBCC.NS','NCC.NS','NELCAST.NS','NEWGEN.NS','NHIT.NS','NIACL.NS','NIITLTD.NS','NIITMTS.NS','NITCO.NS','NIVABUPA.NS','NMDC.NS','NOCIL.NS','NRBBEARING.NS','NRL.NS','NUVOCO.NS','NXST.NS','NXT-INFRA.NS','OAL.NS','OIL.NS','OMNI.NS','ONEPOINT.NS','ONIXSOLAR.NS','ORIANA.NS','ORIENTCABL.NS','ORIENTCEM.NS','ORIENTELEC.NS','ORIENTHOT.NS','ORIENTTECH.NS','OSWALPUMPS.NS','PACEDIGITK.NS','PANACEABIO.NS','PANAMAPET.NS','PANORAMA.NS','PARACABLES.NS','PARAGMILK.NS','PARKHOSPS.NS','PARKHOTELS.NS','PATANJALI.NS','PDSL.NS','PENIND.NS','PETRONET.NS','PGINVIT.NS','PICCADIL.NS','PINELABS.NS','PNCINFRA.NS','PNGSREVA.NS','POCL.NS','POWERICA.NS','PPLPHARMA.NS','PRAJIND.NS','PRAKASH.NS','PRANAV.NS','PREMEXPLN.NS','PRIMESECU.NS','PRINCEPIPE.NS','PRSMJOHNSN.NS','PTC.NS','PWL.NS','QLINE.NS','QUADFUTURE.NS','QUESS.NS','RAILTEL.NS','RAJOOENG.NS','RALLIS.NS','RAMBHAJO.NS','RATNAVEER.NS','RCF.NS','REDINGTON.NS','REDTAPE.NS','REFEX.NS','RELAXO.NS','RELIGARE.NS','RELINFRA.NS','RESPONIND.NS','RGL.NS','RHIM.NS','RIIT.NS','RIR.NS','RITES.NS','ROLEXRINGS.NS','ROTO.NS','ROUTE.NS','RSL.NS','RSYSTEMS.NS','RUPA.NS','RVNL.NS','SAIL.NS','SAIPARENT.NS','SAKSOFT.NS','SAMBHV.NS','SAMHI.NS','SANDUMA.NS','SANGHVIMOV.NS','SANSTAR.NS','SAPPHIRE.NS','SARDAEN.NS','SCI.NS','SDBL.NS','SEIL.NS','SERVOTECH.NS','SETL.NS','SFCTECH.NS','SHADOWFAX.NS','SHAKTIPUMP.NS','SHALBY.NS','SHANKESH.NS','SHANTIGOLD.NS','SHAREINDIA.NS','SHIPROCKET.NS','SHK.NS','SHRINGARMS.NS','SHRIRAMPPS.NS','SHUKRAMED.NS','SILVERTUC.NS','SIRCA.NS','SIS.NS','SKIPPER.NS','SKMEGGPROD.NS','SKYWAYS.NS','SMSPHARMA.NS','SMT.NS','SONATSOFTW.NS','SPARC.NS','SPIC.NS','SPMLINFRA.NS','SPORTKING.NS','SRM.NS','SSWL.NS','STALLION.NS','STARCEMENT.NS','STEAMHOUSE.NS','STEELCAS.NS','SULA.NS','SUMICHEM.NS','SUNFLAG.NS','SUNSHINE.NS','SUNTECK.NS','SUPRAJIT.NS','SURAKSHA.NS','SURYAROSNI.NS','SUVEN.NS','SWANCORP.NS','SWIGGY.NS','SYNGENE.NS','TALBROAUTO.NS','TARIL.NS','TECHNOCRAF.NS','TEMBO.NS','TEMPSENS.NS','TENNIND.NS','TEXINFRA.NS','TEXRAIL.NS','TFCILTD.NS','TGVSL.NS','THOMASCOOK.NS','THYROCARE.NS','TI.NS','TIMETECHNO.NS','TIRUPATIFL.NS','TNPETRO.NS','TRANSRAILL.NS','TRITURBINE.NS','TRIVENI.NS','TRIVENIPT.NS','TRUALT.NS','TTKPRESTIG.NS','TURTLEMINT.NS','UDS.NS','UNIECOM.NS','UNITEDPOLY.NS','URBANCO.NS','USHAMART.NS','UTLSOLAR.NS','UTTAMSUGAR.NS','VAIBHAVGBL.NS','VARMORA.NS','VESUVIUS.NS','VGUARD.NS','VIDYAWIRES.NS','VIKRAMSOLR.NS','VIKRAN.NS','VIMTALABS.NS','VINCOFE.NS','VISHNU.NS','VIYASH.NS','VMARCIND.NS','VMM.NS','VRLLOG.NS','VTL.NS','WAKEFIT.NS','WALCHANNAG.NS','WEBELSOLAR.NS','WELSPUNLIV.NS','XTRANET.NS','YATRA.NS','ZAGGLE.NS','ZEEL.NS','ZENSARTECH.NS','ZETWERK.NS']
-
 
 
 def convert_to_fyers(symbol):
@@ -789,6 +788,7 @@ def evaluate_conditions(df, name, live_ltp=None, market_open_now=None, missing_d
     # Causal (no future leakage) EMA series, for per-event checks
     daily['EMA10_Low_Full'] = daily['Low'].ewm(span=EMA_LENGTH, adjust=False, min_periods=EMA_LENGTH).mean()
     daily['EMA20_Low_Full'] = daily['Low'].ewm(span=20, adjust=False, min_periods=20).mean()
+    daily['EMA50_Low_Full'] = daily['Low'].ewm(span=EMA50_LENGTH, adjust=False, min_periods=EMA50_LENGTH).mean()
     daily['EMA200_Close_Full'] = daily['Close'].ewm(span=EMA200_LENGTH, adjust=False, min_periods=EMA200_LENGTH).mean()
 
     daily_st_full = None
@@ -845,6 +845,9 @@ def evaluate_conditions(df, name, live_ltp=None, market_open_now=None, missing_d
         # Below 200EMA → NO supertrend wait. Above 200EMA (or 200EMA unavailable) → supertrend green needed.
         require_st = (ema200_zone != "Below")
 
+        # NEW: Below 200EMA → accepted candle must also CLOSE above 50EMA(Low).
+        require_50 = REQUIRE_ABOVE_50EMA_BELOW_200 and (ema200_zone == "Below")
+
         if condition_candle_color == "Red":
             if today_date == last_available_date and today_still_forming:
                 ema_ref_price = current_price
@@ -869,13 +872,15 @@ def evaluate_conditions(df, name, live_ltp=None, market_open_now=None, missing_d
         breakout_threshold = prev_row['High'] * (1 - BREAKOUT_TOLERANCE_PCT) if use_tolerance else prev_row['High']
 
         # Scan later candles:
-        #   BELOW 200EMA : first candle meeting the price condition is accepted (no Supertrend check).
+        #   BELOW 200EMA : first candle meeting the price condition AND closing above 50EMA(Low) is accepted
+        #                  (no Supertrend check). If price is met while close <= 50EMA(Low), keep waiting.
         #   ABOVE 200EMA : candle must meet the price condition AND real Supertrend must be GREEN.
         #                  If price is met while ST is red (price below Supertrend), we wait for the
         #                  RED -> GREEN flip and accept the first candle where both are true.
         breakout_confirmed, breakout_date, breakout_close = False, None, None
         first_price_met_date = None
         st_blocked_dates = []
+        ema50_blocked_dates = []
         for j in range(i + 1, len(daily)):
             later_row = daily.iloc[j]
             price_ok = (later_row['Close'] >= breakout_threshold) if use_tolerance else (later_row['Close'] > breakout_threshold)
@@ -886,6 +891,13 @@ def evaluate_conditions(df, name, live_ltp=None, market_open_now=None, missing_d
                 first_price_met_date = later_row['Date']
 
             if not require_st:
+                # ── Below 200EMA branch: extra 50EMA(Low) close check ──
+                if require_50:
+                    ema50_j = daily['EMA50_Low_Full'].iloc[j]
+                    if pd.isna(ema50_j) or later_row['Close'] <= ema50_j:
+                        ema50_blocked_dates.append(later_row['Date'].date())
+                        continue
+
                 breakout_confirmed = True
                 breakout_date = later_row['Date']
                 breakout_close = later_row['Close']
@@ -901,7 +913,12 @@ def evaluate_conditions(df, name, live_ltp=None, market_open_now=None, missing_d
             st_blocked_dates.append(later_row['Date'].date())
 
         if not breakout_confirmed:
-            if st_blocked_dates:
+            if ema50_blocked_dates:
+                print(
+                    f"⛔ {name} → {today_date.date()} ({event_vs_200_label}) price condition met on {ema50_blocked_dates[0]} "
+                    f"({len(ema50_blocked_dates)} candle(s)) but close was NOT above 50EMA(Low) — waiting for close above 50EMA, not accepted"
+                )
+            elif st_blocked_dates:
                 print(
                     f"⛔ {name} → {today_date.date()} ({event_vs_200_label}) price condition met on {st_blocked_dates[0]} "
                     f"({len(st_blocked_dates)} candle(s)) but Supertrend was RED — waiting for RED→GREEN flip, not accepted"
@@ -919,9 +936,18 @@ def evaluate_conditions(df, name, live_ltp=None, market_open_now=None, missing_d
                 f"but Supertrend was RED — accepted later on {breakout_date.date()} after Supertrend turned GREEN"
             )
 
+        if require_50 and ema50_blocked_dates:
+            print(
+                f"⏳ {name} → {today_date.date()} price condition first met on {first_price_met_date.date()} "
+                f"but close was below 50EMA(Low) — accepted later on {breakout_date.date()} after close above 50EMA(Low)"
+            )
+
         # How acceptance happened (goes to Excel)
         if not require_st:
-            acceptance_rule = "Below 200EMA → PrevDay High w/ tolerance (no Supertrend wait)"
+            if require_50:
+                acceptance_rule = "Below 200EMA → PrevDay High w/ tolerance + close above 50EMA(Low) (no Supertrend wait)"
+            else:
+                acceptance_rule = "Below 200EMA → PrevDay High w/ tolerance (no Supertrend wait)"
         elif st_blocked_dates:
             acceptance_rule = ("Above 200EMA → Supertrend RED→GREEN flip + PrevDay High w/ tolerance"
                                if ema200_zone == "Above" else
@@ -974,17 +1000,23 @@ def evaluate_conditions(df, name, live_ltp=None, market_open_now=None, missing_d
         acc_st_val, acc_st_real_color, acc_st_adj_color = get_daily_st_on_date(daily_st_full, final_accepted_date)
         st_flip_on_accepted = is_st_red_to_green_flip(daily_st_full, final_accepted_date)
 
-        # 200EMA(Close) on the FinalAcceptedDate candle
+        # 200EMA(Close) + 50EMA(Low) on the FinalAcceptedDate candle
         accepted_pos_list = daily.index[daily['Date'] == pd.Timestamp(final_accepted_date)]
         acc_ema200_val, acc_vs_200_label, acc_200_dist_pct = None, "NA", None
+        acc_ema50_val, acc_vs_50_label, acc_50_dist_pct = None, "NA", None
         if len(accepted_pos_list) > 0:
             acc_pos = accepted_pos_list[0]
             _acc_ema200 = daily['EMA200_Close_Full'].iloc[acc_pos]
+            _acc_ema50 = daily['EMA50_Low_Full'].iloc[acc_pos]
             _acc_close = daily['Close'].iloc[acc_pos]
             if pd.notna(_acc_ema200):
                 acc_ema200_val = round(float(_acc_ema200), 2)
                 acc_vs_200_label = "Above 200EMA" if _acc_close >= _acc_ema200 else "Below 200EMA"
                 acc_200_dist_pct = round((_acc_close / _acc_ema200 - 1) * 100, 2)
+            if pd.notna(_acc_ema50):
+                acc_ema50_val = round(float(_acc_ema50), 2)
+                acc_vs_50_label = "Above 50EMA(Low)" if _acc_close > _acc_ema50 else "Below 50EMA(Low)"
+                acc_50_dist_pct = round((_acc_close / _acc_ema50 - 1) * 100, 2)
 
         is_up_or_recovered = up_down_move.startswith("UP in") or ", recovered in" in up_down_move
         if is_up_or_recovered and entry_price_val is not None:
@@ -1026,6 +1058,10 @@ def evaluate_conditions(df, name, live_ltp=None, market_open_now=None, missing_d
             "AcceptedDate200EMA_Close": acc_ema200_val,
             "AcceptedCloseVs200EMA": acc_vs_200_label,
             "AcceptedClose200EMADistPct": acc_200_dist_pct,
+            # ── 50 EMA (Low) on accepted candle ──
+            "Accepted50EMA_Low": acc_ema50_val,
+            "AcceptedCloseVs50EMA": acc_vs_50_label,
+            "Accepted50EMADistPct": acc_50_dist_pct,
             # ── Supertrend ──
             "CurrentDailySupertrend": round(current_st_val, 2) if current_st_val is not None else None,
             "CurrentDailySupertrendColor": current_st_color,
@@ -1135,4 +1171,4 @@ def run_all():
 logging.captureWarnings(False)
 warnings.showwarning = _filtered_showwarning
 
-run_all()  # gap down 10ema code + 200EMA acceptance rule
+run_all()  # gap down 10ema code + 200EMA acceptance rule + 50EMA(Low) close rule (below 200EMA)
