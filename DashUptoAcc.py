@@ -1,14 +1,4 @@
-#Interactive charts - accepted-date replay (prev/next), no news, no yfinance
-#v3: search box, 200EMA filter, Random sort, pagination (50 per page), lazy chart rendering
-#v4: per-chart ↻ refresh button (reload from file, regenerate if missing/broken, Shift+click = force regenerate)
-#    "Render Blank Charts" now regenerates charts that have no saved file / can't be drawn, then renders them
-#v5: 1D regenerate = exactly 1 year before earliest accepted date (or whatever history exists)
-#    1D charts open with a ~1 year window; Next/Prev/Reset keep the current zoom (no jump to full zoom-out)
-#v6: event markers (CM / ACC) + highlighted event follow the cursor date in BOTH directions (Next and Prev):
-#    current event = latest event whose Acc date has been reached by the cursor candle
-#    NEW global buttons: "🔄 Refresh View" (reload saved files, regenerate if missing/broken) and
-#                        "⬇ Re-download View" (force fresh download for every chart in the current view)
-#v7: fixed EMAs 10 / 20 / 200 + ONE configurable "Custom EMA" (length + source: close/open/high/low) set from the top bar
+
 import subprocess
 import sys
 import shutil
@@ -74,7 +64,7 @@ CONDITION_MET_EXCEL = f"{BASE_DIR}/1hour_Condition_Met_Stocks.xlsx"
 for _d in [CHART_DIR_1D, CHART_DIR_1W]:
     os.makedirs(_d, exist_ok=True)
 
-# ── Stock list (plain NSE names, e.g. "RELIANCE") ─────────────
+# ── Stock list (plain NSE names, e.g. "RELIANCE") ───────────
 stocks_file = f"{BASE_DIR}/matched_stocks1.txt"
 STOCKS = []
 
@@ -108,7 +98,8 @@ def _norm_200(v):
         return "Below 200EMA"
     return ""
 
-# ── One ENTRY per (stock, condition-met, accepted) row → duplicate stocks get their own chart ──
+# ── One ENTRY per (stock, accepted date).  Rows of the same stock with the SAME accepted date are merged into ONE entry
+#    ("cms" holds every condition-met date of the merged rows, "cm" = the latest one). ──
 ENTRIES = []
 
 def load_entries():
@@ -155,11 +146,28 @@ def load_entries():
                     })
         except Exception as e:
             print(f"❌ Failed to load condition met Excel: {e}")
+    # merge rows with the same stock + same accepted date -> ONE chart, all CM dates kept
+    merged = {}
+    for r in rows:
+        k = (r["name"], r["acc"])
+        if k not in merged:
+            r["cms"] = [r["cm"]] if r["cm"] else []
+            merged[k] = r
+        else:
+            m = merged[k]
+            if r["cm"] and r["cm"] not in m["cms"]:
+                m["cms"].append(r["cm"])
+            if (r["cm"] or "") > (m["cm"] or ""):          # the row with the latest condition-met date stays the main one
+                r["cms"] = m["cms"]
+                merged[k] = r
+    rows = list(merged.values())
+    for r in rows:
+        r["cms"] = sorted(set(r["cms"]))
     # stocks in the list with no Excel row still get one plain chart (ends at last saved candle)
     have = {r["name"] for r in rows}
     for s in STOCKS:
         if s not in have:
-            rows.append({"name": s, "cm": "", "acc": "", "pattern": "", "trade": "",
+            rows.append({"name": s, "cm": "", "cms": [], "acc": "", "pattern": "", "trade": "",
                          "updown": "", "ema_dist": None, "never_below": "", "vs200": ""})
     rows.sort(key=lambda r: (r["name"], r["acc"] or ""), reverse=False)
     # same stock: newest accepted first
@@ -248,13 +256,14 @@ compute_summaries()
 #  Chart regeneration  (used when a saved JSON is missing / broken / doesn't reach the accepted date)
 #  Data source: Yahoo Finance chart API (NSE symbol + ".NS", falls back to ".BO").
 #  Writes the SAME json layout the dashboard already reads:
-#     times, candles[{o,h,l,c}], volume[{y,up}], ema10, ema20, ema200, st_green, st_red
+#     times, candles[{o,h,l,c}], volume[{y,up}], ema10, ema20, ema200, ema200_low, st_green, st_red
 #  (the Custom EMA is calculated live in the browser from the candles, so it is NOT stored in the file)
 #  The old file (if any) is kept as <name>.json.bak
 #
 #  v5: for 1D the saved history starts exactly REGEN_BEFORE_ACC_DAYS["1d"] (365) days before the EARLIEST
 #      accepted date of that stock (or 365 days before today if there is no accepted date).
 #      If the stock has less history than that (newly listed), Yahoo simply returns what exists.
+#  v8: extend_chart() appends the candles that are newer than the last saved one (used by the NEXT ▶ button).
 # =============================================================
 ST_PERIOD = 10          # Supertrend ATR period      (change if your saved charts use something else)
 ST_MULT   = 3.0         # Supertrend multiplier
@@ -384,6 +393,7 @@ def regenerate_chart(name, tf):
         V = [by_date[d][5] for d in dates]
 
         ema10, ema20, ema200 = _ema_list(C, 10), _ema_list(C, 20), _ema_list(C, 200)
+        ema200_low = _ema_list(L, 200)                       # v8: 200 EMA on the LOW
         st_g, st_r = _supertrend_lists(H, L, C, ST_PERIOD, ST_MULT)
 
         start_str = start.strftime("%Y-%m-%d")
@@ -399,7 +409,7 @@ def regenerate_chart(name, tf):
             "candles": [{"o": round(O[i], 2), "h": round(H[i], 2), "l": round(L[i], 2), "c": round(C[i], 2)}
                         for i in range(first, len(dates))],
             "volume": [{"y": V[i], "up": C[i] >= O[i]} for i in range(first, len(dates))],
-            "ema10": ema10[sl], "ema20": ema20[sl], "ema200": ema200[sl],
+            "ema10": ema10[sl], "ema20": ema20[sl], "ema200": ema200[sl], "ema200_low": ema200_low[sl],
             "st_green": st_g[sl], "st_red": st_r[sl],
         }
         path = os.path.join(CHART_DIR_1D if tf == "1d" else CHART_DIR_1W, f"{name}.json")
@@ -416,6 +426,103 @@ def regenerate_chart(name, tf):
             _chart_cache[(name, tf)] = data
         _summarize_name(name)
         print(f"🔄 Regenerated {name} {tf}: {len(data['times'])} candles ({data['times'][0]} → {data['times'][-1]})")
+        return data
+
+def extend_chart(name, tf):
+    """v8 (NEXT ▶ beyond the saved data): download the candles that are NEWER than the last saved candle and append
+    them (candles, volume, EMAs, 200 EMA low, Supertrend) to the saved json.  Old candles are left untouched
+    (only the last saved candle is refreshed, because it may have been a partial day when it was saved).
+    Returns the full chart data (+ "no_new": True when Yahoo has nothing newer)."""
+    if tf not in ("1d", "1w"):
+        return {"error": f"Unknown timeframe '{tf}'"}
+    if name not in {e["name"] for e in ENTRIES}:
+        return {"error": f"{name} is not in the stock list"}
+    old = load_chart(name, tf, use_cache=False)
+    if old.get("error"):                                   # nothing saved yet -> build the whole file
+        return regenerate_chart(name, tf)
+    old_times = list(old["times"])
+    n_old = len(old_times)
+    try:
+        first_dt = datetime.strptime(old_times[0], "%Y-%m-%d")
+    except Exception:
+        return regenerate_chart(name, tf)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    fetch_from = first_dt - timedelta(days=REGEN_WARMUP_DAYS[tf])
+
+    with _regen_lock:
+        rows, err = _fetch_ohlcv(name, tf, fetch_from, now + timedelta(days=1))
+        if not rows:
+            print(f"❌ Extend {name} {tf} failed: {err}")
+            return {"error": f"Could not download newer {name} {tf} candles: {err}"}
+        by_date = {}
+        for r in rows:
+            by_date[r[0]] = r
+        dates = sorted(by_date)
+        pos = {d: i for i, d in enumerate(dates)}
+        O = [by_date[d][1] for d in dates]; H = [by_date[d][2] for d in dates]
+        L = [by_date[d][3] for d in dates]; C = [by_date[d][4] for d in dates]
+        V = [by_date[d][5] for d in dates]
+        last_old = old_times[-1]
+        new_dates = [d for d in dates if d > last_old]
+        if not new_dates:
+            out = dict(old)
+            out["no_new"] = True
+            return out
+
+        ema10, ema20, ema200 = _ema_list(C, 10), _ema_list(C, 20), _ema_list(C, 200)
+        ema200_low = _ema_list(L, 200)
+        st_g, st_r = _supertrend_lists(H, L, C, ST_PERIOD, ST_MULT)
+
+        def padded(key):
+            arr = list(old.get(key) or [])
+            return (arr + [None] * n_old)[:n_old]
+
+        def cndl(i):
+            return {"o": round(O[i], 2), "h": round(H[i], 2), "l": round(L[i], 2), "c": round(C[i], 2)}
+
+        def vol(i):
+            return {"y": V[i], "up": C[i] >= O[i]}
+
+        data = dict(old)
+        candles = list(old["candles"])
+        volume = list(old.get("volume") or [])
+        if len(volume) < n_old:
+            volume += [{"y": 0, "up": True}] * (n_old - len(volume))
+        if last_old in pos:                                # refresh the last saved candle (may have been partial)
+            i = pos[last_old]
+            candles[n_old - 1] = cndl(i)
+            volume[n_old - 1] = vol(i)
+        for d in new_dates:
+            i = pos[d]
+            candles.append(cndl(i))
+            volume.append(vol(i))
+        for key, src in (("ema10", ema10), ("ema20", ema20), ("ema200", ema200), ("st_green", st_g), ("st_red", st_r)):
+            arr = padded(key)
+            arr += [src[pos[d]] for d in new_dates]
+            data[key] = arr
+        if old.get("ema200_low") and len(old["ema200_low"]) == n_old:
+            low_arr = list(old["ema200_low"])
+        else:                                              # older file: fill the 200 EMA (low) for the old candles too
+            low_arr = [ema200_low[pos[t]] if t in pos else None for t in old_times]
+        low_arr += [ema200_low[pos[d]] for d in new_dates]
+        data["ema200_low"] = low_arr
+        data["times"] = old_times + new_dates
+        data["candles"] = candles
+        data["volume"] = volume
+        data["extended"] = now.strftime("%Y-%m-%d %H:%M:%S")
+
+        path = os.path.join(CHART_DIR_1D if tf == "1d" else CHART_DIR_1W, f"{name}.json")
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(data, f)
+            os.replace(tmp, path)
+        except Exception as ex:
+            return {"error": f"Could not save {name} {tf}: {ex}"}
+        with _chart_lock:
+            _chart_cache[(name, tf)] = data
+        _summarize_name(name)
+        print(f"➕ Extended {name} {tf}: +{len(new_dates)} candle(s) → now up to {data['times'][-1]}")
         return data
 
 fundamentals_cache = {}
@@ -453,6 +560,10 @@ def api_chart():
 def api_regenerate():
     return jsonify(regenerate_chart(request.args.get("symbol", ""), request.args.get("tf", "1d")))
 
+@app.route("/api/extend")
+def api_extend():
+    return jsonify(extend_chart(request.args.get("symbol", ""), request.args.get("tf", "1d")))
+
 @app.route("/api/fundamentals_all")
 def api_fundamentals_all():
     return jsonify(fundamentals_cache)
@@ -474,7 +585,7 @@ HTML = r"""
     --accent:#3b82f6; --accent2:#10b981;
     --text:#e5e7eb; --muted:#9ca3af; --green:#22c55e; --red:#ef4444; --yellow:#f59e0b;
     --font:'Inter','Segoe UI',system-ui,sans-serif;
-    --info-w:230px; --row-sep:#262626;
+    --info-w:230px; --row-sep:#262626; --gap-w:70px;
   }
   * { box-sizing:border-box; margin:0; padding:0; }
     html,body { min-height:100%; background:var(--bg); color:var(--text); font-family:var(--font); font-size:13px; }
@@ -494,8 +605,8 @@ HTML = r"""
   #sortSelect, #tradeFilter, #moveFilter, #emaFilter, #customEmaSrc, #customEmaLen { background:#1a1a1a; color:var(--text); border:1px solid var(--border);
     border-radius:6px; padding:4px 8px; font-size:12px; cursor:pointer; outline:none; }
   #customEmaLen { width:62px; cursor:text; }
-  #customEmaLen:focus { border-color:#38bdf8; }
-  .ema-swatch { display:inline-block; width:16px; height:3px; border-radius:2px; background:#38bdf8; }
+  #customEmaLen:focus { border-color:#ffffff; }
+  .ema-swatch { display:inline-block; width:16px; height:3px; border-radius:2px; background:#ffffff; }
   .search-wrap { position:relative; display:flex; align-items:center; }
   #searchInput { background:#1a1a1a; color:var(--text); border:1px solid var(--border);
     border-radius:6px; padding:4px 24px 4px 8px; font-size:12px; width:190px; outline:none; }
@@ -547,12 +658,17 @@ HTML = r"""
     text-transform:uppercase; border-right:2px solid var(--border); display:flex; align-items:center; }
   .ch-tf { flex:0 0 auto; padding:5px 10px; font-size:11px; font-weight:700; letter-spacing:.8px;
     color:var(--muted); text-transform:uppercase; border-right:1px solid var(--border);
-    display:flex; align-items:center; }
+    display:flex; align-items:center; overflow:hidden; white-space:nowrap; }
   .ch-tf:last-child { border-right:none; }
+  .ch-gap { flex:0 0 var(--gap-w); width:var(--gap-w); padding:5px 0; border-right:1px solid var(--border);
+    font-size:9px; color:#4b5563; text-align:center; display:flex; align-items:center; justify-content:center; overflow:hidden; }
   #stockTable { min-width:max-content; }
   .stock-row { display:flex; align-items:stretch; border-bottom:2px solid var(--row-sep);
     background:var(--surface); min-width:max-content; }
   .stock-row:hover { background:#161616; }
+  /* blank gap column after the 1D chart: no chart under the mouse here, so the mouse wheel scrolls the page.
+     Its width is --gap-w, adjustable from the size bar ("Gap After 1D"). */
+  .gap-cell { flex:0 0 var(--gap-w); width:var(--gap-w); background:var(--bg); border-right:1px solid var(--border); }
   .info-strip { flex:0 0 var(--info-w); min-width:var(--info-w); padding:10px 10px 8px 12px;
     border-right:2px solid var(--border); display:flex; flex-direction:column; gap:3px;
     justify-content:flex-start; background:#0c0c0c; position:sticky; left:0; z-index:10; }
@@ -680,9 +796,9 @@ HTML = r"""
     </select>
   </div>
   <div class="sep"></div>
-  <div class="sort-wrap" title="One extra EMA line (sky blue) drawn on every 1D / 1W chart. Change length or source and the charts redraw instantly. 10 / 20 / 200 EMA are always shown.">
+  <div class="sort-wrap" title="One extra EMA line (white, thick) drawn on every 1D / 1W chart. Change length or source and the charts redraw instantly. 10 / 20 EMA and the 200 EMA (sky blue, on the Low) are always shown.">
     <span class="ema-swatch"></span>
-    <label style="color:#38bdf8;font-weight:700">Custom EMA:</label>
+    <label style="color:#ffffff;font-weight:700">Custom EMA:</label>
     <label>Length</label>
     <input id="customEmaLen" type="number" min="1" max="500" step="1" value="42"/>
     <label>Source</label>
@@ -709,13 +825,19 @@ HTML = r"""
     <span class="tf-size-label" style="color:#34d399">1D</span>
     <div class="size-ctrl"><label>Canvas Width</label>
       <button class="step-btn" onclick="stepSize('1d','width',-40)">−</button>
-      <span class="size-val" id="val-1d-width">500px</span>
+      <span class="size-val" id="val-1d-width">820px</span>
       <button class="step-btn" onclick="stepSize('1d','width',40)">+</button></div>
     <div class="size-ctrl"><label>Canvas Height</label>
       <button class="step-btn" onclick="stepSize('1d','h',-30)">−</button>
-      <span class="size-val" id="val-1d-h">320px</span>
+      <span class="size-val" id="val-1d-h">500px</span>
       <button class="step-btn" onclick="stepSize('1d','h',30)">+</button></div>
     <button class="btn-sm" onclick="applyAll('1d')">Apply to all 1D</button>
+    <div class="size-ctrl" title="Blank gap between the 1D chart and the Weekly Line chart (mouse wheel scrolls the page over it). Applies instantly.">
+      <label style="color:#fbbf24">Gap After 1D</label>
+      <button class="step-btn" onclick="stepGap(-20)">−</button>
+      <span class="size-val" id="val-gap">70px</span>
+      <button class="step-btn" onclick="stepGap(20)">+</button>
+      <button class="btn-sm" onclick="resetGap()" title="Back to 70px">⟲</button></div>
   </div>
   <div class="tf-size-group">
     <span class="tf-size-label" style="color:#fbbf24">1W</span>
@@ -734,9 +856,10 @@ HTML = r"""
 
 <div id="colHeader">
   <div class="ch-info">Stock</div>
-  <div class="ch-tf" style="width:520px">1 Day · up to Accepted Date</div>
-  <div class="ch-tf" style="width:520px">Weekly Line · up to Accepted Date</div>
-  <div class="ch-tf" style="width:520px">1 Week · up to Accepted Date</div>
+  <div class="ch-tf" id="chd-1d" style="width:833px">1 Day · up to Accepted Date</div>
+  <div class="ch-gap" id="chd-gap" title="Blank gap - scroll the page with the mouse wheel here">↕</div>
+  <div class="ch-tf" id="chd-wl" style="width:513px">Weekly Line · up to Accepted Date</div>
+  <div class="ch-tf" id="chd-1w" style="width:513px">1 Week · up to Accepted Date</div>
 </div>
 
 <div id="stockTable"></div>
@@ -757,8 +880,10 @@ const eventsByName = {};
 ENTRIES.forEach(e => { (eventsByName[e.name] = eventsByName[e.name] || []).push(e); });
 const curEvent = {};       // row id -> event currently shown on the chart
 
-// ── Custom EMA (v7): ONE configurable EMA, length + source chosen from the top bar ──
-const CUSTOM_EMA_COLOR = '#38bdf8';                      // sky blue
+// ── EMA colours (v8): 200 EMA = sky blue (on the LOW), Custom EMA = white; both width 2 ──
+const E200_COLOR = '#38bdf8';
+const CUSTOM_EMA_COLOR = '#ffffff';
+const EMA_LINE_WIDTH = 2;
 const SRC_LABEL = { c: 'Close', o: 'Open', h: 'High', l: 'Low' };
 const customEma = { len: 42, src: 'c' };                 // defaults (used only if nothing saved in the browser)
 try {
@@ -814,10 +939,14 @@ function fitEventList(id) {
   list.style.maxHeight = (last.offsetTop + last.offsetHeight + 2) + 'px';
 }
 
+// all condition-met dates of an event (rows with the same accepted date were merged on the server)
+function cmDates(ev) { return (ev.cms && ev.cms.length) ? ev.cms : (ev.cm ? [ev.cm] : []); }
+
 function eventItemHTML(ev) {
+  const cms = cmDates(ev);
   return `<div class="ev-item" data-evid="${ev.id}">
     <div class="ev-dates">
-      <span><span class="ev-lbl">CM:</span> ${ev.cm || '—'}</span>
+      <span><span class="ev-lbl">CM${cms.length > 1 ? ' (' + cms.length + ')' : ''}:</span> ${cms.length ? cms.join(', ') : '—'}</span>
       <span><span class="ev-lbl">Acc:</span> <span class="ev-acc">${ev.acc || '—'}</span></span>
     </div>
     <div class="ev-badges">${tradeBadge(ev.trade)}${moveBadge(ev.updown)}${emaBadge(ev.vs200)}</div>
@@ -838,8 +967,41 @@ let searchTerms = [];      // lowercase search terms (OR-matched against stock n
 let viewList = [];
 let shownCount = 0;
 
-const sizeState = { '1d': { width:500, h:320 }, '1w': { width:500, h:320 } };
+// v9: 1D charts default to 820 x 500
+const sizeState = { '1d': { width:820, h:500 }, '1w': { width:500, h:320 } };
 function wlineSize() { return sizeState['1w']; }
+
+// ── v9: adjustable blank gap after the 1D chart (remembered in this browser) ──
+const GAP_DEFAULT = 70, GAP_MIN = 0, GAP_MAX = 2000;
+const gapState = { w: GAP_DEFAULT };
+try {
+  const g = parseInt(localStorage.getItem('gapAfter1d'), 10);
+  if (!Number.isNaN(g) && g >= GAP_MIN && g <= GAP_MAX) gapState.w = g;
+} catch (err) {}
+
+function applyGap() {
+  document.documentElement.style.setProperty('--gap-w', gapState.w + 'px');   // gap cells in every row + the header cell
+  const v = document.getElementById('val-gap');
+  if (v) v.textContent = gapState.w + 'px';
+  try { localStorage.setItem('gapAfter1d', String(gapState.w)); } catch (err) {}
+}
+function stepGap(delta) {
+  gapState.w = Math.max(GAP_MIN, Math.min(GAP_MAX, gapState.w + delta));
+  applyGap();
+  setStatus(`Gap after 1D chart: ${gapState.w}px`);
+}
+function resetGap() {
+  gapState.w = GAP_DEFAULT;
+  applyGap();
+  setStatus(`Gap after 1D chart reset to ${GAP_DEFAULT}px`);
+}
+
+// keep the column header cells as wide as the chart cells (canvas + 12px padding + 1px border)
+function syncHeader() {
+  const w1d = sizeState['1d'].width + 13, w1w = sizeState['1w'].width + 13;
+  const set = (id, w) => { const el = document.getElementById(id); if (el) el.style.width = w + 'px'; };
+  set('chd-1d', w1d); set('chd-wl', w1w); set('chd-1w', w1w);
+}
 
 function classifyMove(v) {
   const s = (v || '').toLowerCase().trim();
@@ -878,6 +1040,7 @@ function applyAll(tf) {
       if (reg) { reg.chart.resize(sz.width, sz.h); reg.chart.timeScale().fitContent(); }
     }
   }
+  syncHeader();
   setStatus(`Applied canvas size to all visible ${tf}${tf === '1w' ? ' + Weekly Line' : ''} charts`);
 }
 
@@ -945,7 +1108,7 @@ function renderFundamentals(id, d) {
     ${row('EPS Trend', epsVal)}${row('EPS History', epsHistStr || null)}${row('Margin', marginVal)}`;
 }
 
-// ── Row scaffolding: ONE ROW PER ENTRY (duplicate stocks get a row each) ──
+// ── Row scaffolding: ONE ROW PER ENTRY (one per stock + accepted date) ──
 function tradeBadge(t) {
   if (!t) return '';
   let color = '#9ca3af', bg = '#1a1a1a', border = '#2a2a2a';
@@ -980,7 +1143,7 @@ function navCell(id, tf, label) {
       <div class="cell-label-btns">
         <button class="btn-sm btn-refresh" data-refresh="${id}-${tf}" onclick="refreshChart(${id},'${tf}',event)" title="${REFRESH_TITLE}">↻</button>
         <button class="btn-sm btn-nav" onclick="stepChart(${id},'${tf}',-1)">◀ Prev</button>
-        <button class="btn-sm btn-nav" onclick="stepChart(${id},'${tf}',1)">Next ▶</button>
+        <button class="btn-sm btn-nav" id="next-${id}-${tf}" onclick="stepChart(${id},'${tf}',1)" title="Next candle (downloads newer candles automatically when the saved data ends)">Next ▶</button>
         <button class="btn-sm" onclick="resetChart(${id},'${tf}')" title="Back to accepted date">⟲</button>
       </div>
     </div>`;
@@ -1027,6 +1190,13 @@ function buildRow(e) {
       <div class="chart-pending" style="width:100%;height:100%">${pendingMsg}</div>
     </div>`;
   row.appendChild(c1d);
+
+  // blank gap column: nothing here captures the mouse wheel, so the page can be scrolled from this spot
+  // (width = --gap-w, adjustable from the size bar)
+  const gap = document.createElement('div');
+  gap.className = 'gap-cell';
+  gap.title = 'Blank gap - scroll the page with the mouse wheel here';
+  row.appendChild(gap);
 
   const wcell = document.createElement('div');
   wcell.className = 'chart-cell'; wcell.id = `cell-${id}-wline`;
@@ -1286,13 +1456,47 @@ async function refreshVisible(force, ev) {
   }
 }
 
-function stepChart(id, tf, delta) {
+// ── NEXT / PREV ──────────────────────────────────────────────
+//  Next at the LAST saved candle (v8): ask the server to download the newer candle(s), append them to the saved file,
+//  then step onto the next one.  Prev / Next inside the saved data work exactly as before.
+const extending = {};
+async function extendAndStep(id, tf) {
+  const key = `${id}_${tf}`, e = entryMap[id];
+  if (extending[key]) return;
+  extending[key] = true;
+  const btn = document.getElementById(`next-${id}-${tf}`);
+  if (btn) btn.classList.add('loading');
+  try {
+    setStatus(`${e.name} ${tf}: fetching the next candle…`);
+    const r = await fetch(`/api/extend?symbol=${encodeURIComponent(e.name)}&tf=${tf}`);
+    const nd = await r.json();
+    if (nd.error) { setStatus(`${e.name} ${tf}: could not fetch the next candle — ${nd.error}`); return; }
+    const oldLen = (chartData[`${e.name}_${tf}`] || { times: [] }).times.length;
+    chartData[`${e.name}_${tf}`] = nd;                      // shared by every row of this stock
+    if (nd.times.length > oldLen) {
+      cursors[key] = Math.min(cursors[key] + 1, nd.times.length - 1);
+      renderChart(id, tf, true);                            // keep zoom
+      setStatus(`${e.name} ${tf}: loaded ${nd.times[cursors[key]]} · data now saved up to ${nd.times[nd.times.length - 1]}`);
+    } else {
+      setStatus(`${e.name} ${tf}: no newer candle available yet (latest is ${nd.times[nd.times.length - 1]})`);
+    }
+  } catch (err) {
+    console.error(err);
+    setStatus(`${e.name} ${tf}: next-candle fetch failed — ${err}`);
+  } finally {
+    extending[key] = false;
+    if (btn) btn.classList.remove('loading');
+  }
+}
+
+async function stepChart(id, tf, delta) {
   const key = `${id}_${tf}`;
   const e = entryMap[id];
   const d = chartData[`${e.name}_${tf}`];
   if (!d || cursors[key] == null) { setStatus('Chart not loaded yet'); return; }
+  if (delta > 0 && cursors[key] >= d.times.length - 1) { await extendAndStep(id, tf); return; }
   const next = Math.max(0, Math.min(d.times.length - 1, cursors[key] + delta));
-  if (next === cursors[key]) { setStatus(delta > 0 ? 'No more saved candles after this' : 'Start of saved data'); return; }
+  if (next === cursors[key]) { setStatus('Start of saved data'); return; }
   cursors[key] = next;
   renderChart(id, tf, true);            // keep zoom
 }
@@ -1318,6 +1522,23 @@ function calcEMA(vals, span) {
     e = e === null ? v : v * k + e * (1 - k);
     return i >= span - 1 ? +e.toFixed(2) : null;
   });
+}
+
+// 200 EMA on the LOW (v8).  Uses "ema200_low" from the saved file when it exists (exact, warmed up).
+// Older files only have the close-based 200 EMA: EMA is linear, so  EMA(low) = EMA(close) + EMA(low - close).
+// The (low - close) series is tiny and stable, so seeding it at the first candle gives an almost exact result.
+function ema200LowArr(data) {
+  if (data.ema200_low && data.ema200_low.length) return data.ema200_low;
+  if (data._e200lowCache) return data._e200lowCache;
+  const k = 2 / 201;
+  let e = null;
+  const diff = data.candles.map(c => {
+    const v = c.l - c.c;
+    e = e === null ? v : v * k + e * (1 - k);
+    return e;
+  });
+  data._e200lowCache = (data.ema200 || []).map((v, i) => (v == null ? null : +(v + diff[i]).toFixed(2)));
+  return data._e200lowCache;
 }
 
 // Custom EMA: read length + source from the top bar, then redraw every drawn chart (zoom is kept)
@@ -1398,9 +1619,10 @@ function renderChart(id, tf, keepZoom = false) {
   // fixed EMAs (always on)
   const ema20Series  = mk(data.ema20,  '#fbbf24', 1);
   const ema10Series  = mk(data.ema10,  '#a5b4fc', 1);
-  const ema200Series = mk(data.ema200, '#ffffff', 2);
-  // custom EMA: length + source come from the top bar, calculated from the candles (full history, then cut at cursor)
-  const customEmaSeries = mk(calcEMA(data.candles.map(c => c[customEma.src]), customEma.len), CUSTOM_EMA_COLOR, 1.5);
+  // v8: 200 EMA = sky blue, calculated on the LOW
+  const ema200Series = mk(ema200LowArr(data), E200_COLOR, EMA_LINE_WIDTH);
+  // v8: custom EMA = white, same thickness as the 200 EMA; length + source come from the top bar (full history, then cut at cursor)
+  const customEmaSeries = mk(calcEMA(data.candles.map(c => c[customEma.src]), customEma.len), CUSTOM_EMA_COLOR, EMA_LINE_WIDTH);
 
   const stSeriesList = [];
   function addSegments(arr, color) {
@@ -1431,12 +1653,12 @@ function renderChart(id, tf, keepZoom = false) {
     });
   }
 
-  // Markers follow the CURRENT event only (CM amber + ACC cyan); old event's markers disappear on redraw
+  // Markers follow the CURRENT event only: ALL its CM dates (amber, rows merged on the same accepted date) + ONE ACC (cyan)
   if (tf === '1d') {
     const markers = [];
-    if (ev.cm) {
-      const ci = lastIdxLE(T, ev.cm);
-      if (ci >= 0 && T[ci] === ev.cm) markers.push({ time: T[ci], position: 'belowBar', color: '#d97706', shape: 'arrowUp', text: 'CM' });
+    for (const cmDate of cmDates(ev)) {
+      const ci = lastIdxLE(T, cmDate);
+      if (ci >= 0 && T[ci] === cmDate) markers.push({ time: T[ci], position: 'belowBar', color: '#d97706', shape: 'arrowUp', text: 'CM' });
     }
     if (ev.acc) {
       const ai2 = lastIdxLE(T, ev.acc);
@@ -1992,6 +2214,8 @@ async function renderBlankCharts() {
 }
 
 window.addEventListener('DOMContentLoaded', async () => {
+  applyGap();                       // v9: restore the saved gap width
+  syncHeader();                     // v9: header columns match the chart widths
   await fetchAllFundamentals();     // so the fundamentals sort/rows have data from the start
   refreshView(false);
 });
@@ -2004,7 +2228,7 @@ window.addEventListener('DOMContentLoaded', async () => {
 if __name__ == "__main__":
     print(f"✅ Loaded {len(STOCKS)} stocks")
     load_fundamentals_from_file()
-    print("ℹ️  Charts are read from saved JSON files (1daycharts / weeklycharts). Missing/broken ones can be regenerated from the dashboard (↻ / Render Blank Charts / 🔄 Refresh View).")
+    print("ℹ️  Charts are read from saved JSON files (1daycharts / weeklycharts). Missing/broken ones can be regenerated from the dashboard (↻ / Render Blank Charts / 🔄 Refresh View). NEXT ▶ past the last saved candle downloads the newer candles automatically.")
 
     time.sleep(1)
 
