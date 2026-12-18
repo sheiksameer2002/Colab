@@ -30,7 +30,7 @@ REDIRECT_URI = 'https://www.google.com/'
 
 FYERS_ID     = 'YS09945'
 TOTP_SECRET  = 'NPXD6XPIINGYFXDLIAQAJ7O3KTGX7URU'   # base32 key from Fyers 2FA setup
-PIN          = '8978'                    # your 4-digit PIN
+PIN          = '2525'                    # your 4-digit PIN
 # ────────────────────────────────────────────────────────────
 
 BASE_DIR   = r'C:\Users\sheik\PycharmProjects\MyProject'

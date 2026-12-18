@@ -76,7 +76,7 @@ FULL_RELOAD_SEC   = 1800       # every 30 min the full history is re-downloaded;
 FULL_RANGE        = {"5m": "1mo", "1d": "2y"}    # history kept (extra history = warm-up for EMAs / Supertrend)
 INC_RANGE         = {"5m": "1d",  "1d": "5d"}    # small request used for every live tick
 FETCH_5M_DEFAULT  = True         # "Fetch 5m" toggle when the page opens  (True = ON  -> 5m data is downloaded)
-FETCH_1D_DEFAULT  = False        # "Fetch 1D" toggle when the page opens  (False = OFF -> NOTHING is downloaded for 1D until you switch it ON)
+FETCH_1D_DEFAULT  = True         # "Fetch 1D" toggle when the page opens  (True = ON  -> 1D data is downloaded, same as 5m)
 
 # ── Fyers (primary source) ────────────────────────────────────
 # Put your credentials in ONE of these places (checked in this order):
@@ -91,8 +91,8 @@ FYERS_ENABLED      = True        # False = Yahoo only
 PRINT_OHLC         = True        # console: print the latest candle(s) O/H/L/C/V + timestamp after EVERY fetch
 OHLC_PRINT_CANDLES = 1           # how many of the latest candles to print per fetch (2 = last closed + live one)
 FYERS_DEBUG        = True        # prints  DEBUG <stock>: s=..., candle_count=...  for every Fyers history call
-FYERS_SLEEP        = 0.45        # MINIMUM GAP between the start of two Fyers history calls (global). 0.35s = ~170 calls/min (Fyers limit is 200/min, 10/s)
-FYERS_RATE_PAUSE   = 5           # if Fyers answers "rate limit", hold ALL Fyers calls for this many seconds
+FYERS_SLEEP        = 1.25        # MINIMUM GAP between the start of two Fyers history calls (global). 0.35s = ~170 calls/min (Fyers limit is 200/min, 10/s)
+FYERS_RATE_PAUSE   = 60           # if Fyers answers "rate limit", hold ALL Fyers calls for this many seconds
 FYERS_AUTH_PAUSE   = 300         # if the token is rejected, skip Fyers (use Yahoo) for this many seconds
 FYERS_SYMBOL_PAUSE = 600         # if Fyers says a symbol is INVALID, skip Fyers for that symbol for this many seconds
 FETCH_SUMMARY_EVERY = 25         # console: print "Fyers x | Yahoo y | failed z" after every N data fetches (0 = never)
@@ -193,10 +193,11 @@ load_entries()
 #  - first request per stock/timeframe downloads the full history (5m: 1 month, 1D: 2 years)
 #  - every live tick afterwards only fetches the latest candles and merges them in (fast, light on rate limits)
 #  - with Yahoo the last candle is also updated with Yahoo's regularMarketPrice, so LTP is as fresh as Yahoo has it
+#  - the "1D Fyers" button downloads the 1D history ONCE from Fyers (same global FYERS_SLEEP gap as 5m)
 # =============================================================
 YF_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                             "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
-LIVE_STORE = {}            # (name, tf) -> {"rows":{key:(o,h,l,c,v)}, "full_at":ts, "built_at":ts, "data":{...}}
+LIVE_STORE = {}            # (name, tf) -> {"rows":{key:(o,h,l,c,v)}, "full_at":ts, "built_at":ts, "pinned":bool, "data":{...}}
 _SUFFIX = {}               # name -> ".NS" / ".BO"  (remembers which one worked)
 _key_locks = {}
 _key_locks_guard = threading.Lock()
@@ -387,7 +388,7 @@ def _fyers_fetch(name, tf, rng):
                "range_from": cur.strftime("%Y-%m-%d"), "range_to": end.strftime("%Y-%m-%d"), "cont_flag": "1"}
         response = None
         for _attempt in range(2):                      # one automatic retry on a network / SDK exception
-            _fyers_wait_slot()
+            _fyers_wait_slot()                         # same global time delay for 5m AND 1D (FYERS_SLEEP)
             try:
                 response = fyers.history(req)
             except Exception as ex:
@@ -421,7 +422,7 @@ def _fyers_fetch(name, tf, rng):
                 _fyers_off_until = time.time() + FYERS_AUTH_PAUSE
                 print(f"❌ FYERS AUTH PROBLEM ({last_err}) - using Yahoo for the next {FYERS_AUTH_PAUSE}s. "
                       f"Generate a new access token and save it in token.txt (it is re-read automatically).")
-            elif code == 429 or "limit" in low:
+            elif code in (429,-360) or "limit" in low:
                 _fyers_backoff(FYERS_RATE_PAUSE)
                 print(f"⚠ FYERS RATE LIMIT hit on {stock} - holding all Fyers calls for {FYERS_RATE_PAUSE}s, "
                       f"this request falls back to Yahoo (raise FYERS_SLEEP if this repeats)")
@@ -456,11 +457,11 @@ def _print_fetch_summary():
     if FETCH_SUMMARY_EVERY and n and n % FETCH_SUMMARY_EVERY == 0:
         print(f"📊 Data source summary: Fyers {_fetch_stats['Fyers']} | Yahoo {_fetch_stats['Yahoo']} | both failed {_fetch_stats['Failed']}")
 
-def _fetch(name, tf, rng):
-    """5m: Fyers first, Yahoo as fallback.   1d: Yahoo first, Fyers as fallback.
+def _fetch(name, tf, rng, prefer=None):
+    """5m: Fyers first, Yahoo as fallback.   1d: Yahoo first, Fyers as fallback  (unless prefer == "Fyers": Fyers first).
     Returns (rows, tick, error, source, fallback_error)
     fallback_error = why the FIRST-choice source failed (None when it worked)."""
-    if tf == "5m":
+    if tf == "5m" or prefer == "Fyers":
         (n1, f1), (n2, f2) = ("Fyers", _fyers_fetch), ("Yahoo", _yf_fetch)
     else:
         (n1, f1), (n2, f2) = ("Yahoo", _yf_fetch), ("Fyers", _fyers_fetch)
@@ -631,17 +632,24 @@ def _print_ohlc(name, tf, src, data):
         print(f"[{datetime.now().strftime('%H:%M:%S')}] {name:<12} {tf:<2} {str(src):<5} candle {ts} | "
               f"O {data['o'][i]}  H {data['h'][i]}  L {data['l'][i]}  C {data['c'][i]}  V {data['v'][i]}")
 
-def get_live(name, tf, ttl=LIVE_TTL, force_full=False):
+def get_live(name, tf, ttl=LIVE_TTL, force_full=False, prefer=None):
+    """prefer == "Fyers" (1D only): one-time full history download from Fyers first (Yahoo only as fallback).
+    The history then stays pinned to that download: the 30-min automatic full reload is skipped for it,
+    live ticks only merge the newest candles in."""
     if tf == "1d":
         ttl = max(ttl, 10.0)
+    if prefer == "Fyers" and tf == "1d":
+        force_full = True
+    else:
+        prefer = None
     k = (name, tf)
     with _lock_for(k):
         st = LIVE_STORE.get(k)
         now = time.time()
         if st and not force_full and now - st["built_at"] < ttl:
             return st["data"]
-        need_full = force_full or not st or now - st["full_at"] > FULL_RELOAD_SEC
-        rows, tick, err, src, ferr = _fetch(name, tf, FULL_RANGE[tf] if need_full else INC_RANGE[tf])
+        need_full = force_full or not st or (now - st["full_at"] > FULL_RELOAD_SEC and not st.get("pinned"))
+        rows, tick, err, src, ferr = _fetch(name, tf, FULL_RANGE[tf] if need_full else INC_RANGE[tf], prefer)
         if not rows:
             if st:                                             # keep showing the old data, flag it as stale
                 d = dict(st["data"]); d["stale"] = err
@@ -651,17 +659,19 @@ def get_live(name, tf, ttl=LIVE_TTL, force_full=False):
         if need_full:
             merged = {r[0]: r[1:] for r in rows}
             full_at = now
+            pinned = (prefer == "Fyers" and src == "Fyers")
         else:
             merged = st["rows"]
             for r in rows:
                 merged[r[0]] = r[1:]
             full_at = st["full_at"]
+            pinned = bool(st.get("pinned"))
         _apply_tick(merged, tf, tick)
         data = _build(name, tf, merged)
         data["source"] = src
         data["fallback_error"] = ferr                                # why the first-choice source failed (None if it worked) - shown as a tooltip on the chart time stamp
         _print_ohlc(name, tf, src, data)
-        LIVE_STORE[k] = {"rows": merged, "full_at": full_at, "built_at": time.time(), "data": data}
+        LIVE_STORE[k] = {"rows": merged, "full_at": full_at, "built_at": time.time(), "pinned": pinned, "data": data}
         return data
 
 def _screen_one(nm, L, src="c", use5m=True, use1d=False):
@@ -719,7 +729,8 @@ def api_live():
     except ValueError:
         ttl = LIVE_TTL
     ttl = max(0.0, min(120.0, ttl))
-    return jsonify(get_live(sym, tf, ttl=ttl, force_full=request.args.get("full") == "1"))
+    prefer = "Fyers" if (request.args.get("src", "").lower() == "fyers" and tf == "1d") else None   # "1D Fyers" button
+    return jsonify(get_live(sym, tf, ttl=ttl, force_full=request.args.get("full") == "1", prefer=prefer))
 
 @app.route("/api/screen")
 def api_screen():
@@ -753,6 +764,8 @@ def api_fundamentals_all():
 # =============================================================
 #  HTML  (lightweight-charts, live 5m + 1D)
 # =============================================================
+
+# ── startup ───────────────────────────────────────────────────
 HTML = r"""
 <!DOCTYPE html>
 <html lang="en">
@@ -767,20 +780,18 @@ HTML = r"""
     --accent:#3b82f6; --accent2:#10b981;
     --text:#e5e7eb; --muted:#9ca3af; --green:#22c55e; --red:#ef4444; --yellow:#f59e0b;
     --font:'Inter','Segoe UI',system-ui,sans-serif;
-    --info-w:230px; --gap-w:40px; --row-sep:#262626; --table-w:1260px; --head-h:150px;
+    --info-w:230px; --gap-w:40px; --row-sep:#262626; --table-w:1900px; --head-h:150px;
   }
   * { box-sizing:border-box; margin:0; padding:0; }
   html,body { min-height:100%; background:var(--bg); color:var(--text); font-family:var(--font); font-size:13px; }
   body { min-width:max-content; }
-  /* ONE sticky block (top bar + size bar + column header). Its width = left pane + 5m chart + gap + 1D chart, so the
-     controls wrap into more rows when the charts are narrow and spread out when they are wide (never wider than the screen). */
   #stickyHead { position:sticky; top:0; z-index:200; width:var(--table-w); }
   #topbar {
     position:sticky; left:0; z-index:2; width:min(var(--table-w), calc(100vw - 17px)); background:var(--surface);
-    border-bottom:1px solid var(--border); padding:7px 14px;
-    display:flex; align-items:center; gap:8px 10px; flex-wrap:wrap;
+    border-bottom:1px solid var(--border); padding:7px 14px 0;
     box-shadow:0 1px 4px rgba(0,0,0,.5);
   }
+  .tb-row { display:flex; align-items:center; gap:6px 10px; flex-wrap:wrap; padding-bottom:7px; }
   #topbar .brand { font-size:15px; font-weight:700; color:var(--accent); letter-spacing:.5px; }
   #topbar .sep   { width:1px; height:20px; background:var(--border); }
   .mode-badge { font-size:11px; font-weight:700; padding:3px 9px; border-radius:10px;
@@ -789,18 +800,16 @@ HTML = r"""
   .sort-wrap label { color:var(--muted); font-size:11px; white-space:nowrap; }
   #sortSelect, #filterSelect, #customEmaSrc, #customEmaLen, #boxEmaLen, #boxEmaSrc, #refreshSecs, #alertPct, #alertCandles { background:#1a1a1a; color:var(--text); border:1px solid var(--border);
     border-radius:6px; padding:4px 8px; font-size:12px; cursor:pointer; outline:none; }
-  #customEmaLen, #boxEmaLen, #refreshSecs { width:62px; cursor:text; }
-  #alertPct, #alertCandles { width:56px; cursor:text; }
+  #customEmaLen, #boxEmaLen { width:62px; cursor:text; }
   #customEmaLen:focus { border-color:#38bdf8; }
   #boxEmaLen:focus, #boxEmaSrc:focus { border-color:#ffffff; }
   #refreshSecs:focus { border-color:#ef4444; }
   #alertPct:focus, #alertCandles:focus { border-color:#22c55e; }
   .ema-swatch { display:inline-block; width:16px; height:3px; border-radius:2px; background:#38bdf8; }
-  .live-dot { width:9px; height:9px; border-radius:50%; background:#6b7280; display:inline-block; }
+  .live-dot { width:8px; height:8px; border-radius:50%; background:#6b7280; display:inline-block; }
   .live-dot.on { background:#22c55e; box-shadow:0 0 6px #22c55e; animation:pulse 1.4s infinite; }
   .live-dot.busy { background:#f59e0b; box-shadow:0 0 6px #f59e0b; }
   @keyframes pulse { 0%{opacity:1} 50%{opacity:.35} 100%{opacity:1} }
-  #nextTick { font-size:11px; color:var(--muted); min-width:70px; }
   .search-wrap { position:relative; display:flex; align-items:center; }
   #searchInput { background:#1a1a1a; color:var(--text); border:1px solid var(--border);
     border-radius:6px; padding:4px 24px 4px 8px; font-size:12px; width:190px; outline:none; }
@@ -818,6 +827,10 @@ HTML = r"""
   .btn-alert-off { background:#1a1a1a; color:#9ca3af; border-color:#2a2a2a; }
   .btn-fetch { background:#1a1a1a; color:#9ca3af; border-color:#2a2a2a; }
   .btn-fetch.on { background:#062a1f; color:#34d399; border-color:#0f5c43; }
+  .btn-fyers1d { background:#2a1606; color:#fb923c; border-color:#7c2d12; }
+  .btn-hidebar { background:#1a1a1a; color:#fbbf24; border-color:#5c4008; }
+  .btn-hidecol { background:#1a1a1a; color:#f472b6; border-color:#5b1d3f; }
+  .btn-hidecol.is-hidden { background:#2a0f1c; color:#fda4af; border-color:#9f1239; }
   .btn:hover { opacity:.8; transform:translateY(-1px); }
   .btn:active { transform:translateY(0); opacity:1; }
   .btn.loading { opacity:.5; pointer-events:none; }
@@ -829,11 +842,43 @@ HTML = r"""
   .btn-refresh { color:#34d399; background:#062a1f; border-color:#0f5c43; font-size:11px; }
   .btn-refresh.loading { animation:spin-pulse 1s linear infinite; }
   @keyframes spin-pulse { 0%{opacity:.35} 50%{opacity:.8} 100%{opacity:.35} }
-  #statusBadge { margin-left:auto; font-size:11px; color:var(--muted); max-width:100%; }
+
+  /* small live-control group */
+  .mini { gap:4px; }
+  .mini label { font-size:10px; }
+  .mini.btn, .mini .btn { padding:2px 7px; font-size:10px; gap:3px; border-radius:5px; }
+  #refreshSecs, #alertPct, #alertCandles { font-size:10px; padding:2px 5px; border-radius:5px; cursor:text; }
+  #refreshSecs { width:46px; }
+  #alertPct { width:42px; }
+  #alertCandles { width:38px; }
+  #nextTick { font-size:10px; color:var(--muted); min-width:52px; white-space:nowrap; }
+  #statusBadge { margin-left:auto; font-size:10px; color:var(--muted); max-width:340px;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+
+  /* main (always visible) row: adjustable height */
+  #mainRow { overflow-y:auto; overflow-x:hidden; }
+  #mainRow::-webkit-scrollbar { width:6px; }
+  #mainRow::-webkit-scrollbar-thumb { background:#3a3a3a; border-radius:3px; }
+
+  /* hideable controls panel (Fetch toggles, Alert, both EMA boxes + pane / gap / canvas size controls) */
+  #topExtra { display:flex; align-items:center; gap:8px 10px; flex-wrap:wrap;
+    border-top:1px solid var(--border); padding:7px 0; overflow-y:auto; overflow-x:hidden; }
+  #topExtra::-webkit-scrollbar { width:6px; }
+  #topExtra::-webkit-scrollbar-thumb { background:#3a3a3a; border-radius:3px; }
+  #topExtra.collapsed { display:none; }
+  #tbResizer, #rowResizer { height:7px; margin:0 -14px; cursor:ns-resize; background:transparent; position:relative; touch-action:none; }
+  #tbResizer::after, #rowResizer::after { content:''; position:absolute; left:50%; top:2px; width:46px; height:3px; margin-left:-23px;
+    border-radius:2px; background:#3a3a3a; }
+  #tbResizer:hover, #tbResizer.drag, #rowResizer:hover, #rowResizer.drag { background:rgba(59,130,246,.25); }
+  #tbResizer:hover::after, #tbResizer.drag::after, #rowResizer:hover::after, #rowResizer.drag::after { background:#3b82f6; }
+  #tbResizer.off { display:none; }
+  .h-ctrl { display:flex; align-items:center; gap:4px; }
+  .h-ctrl label { color:var(--muted); font-size:10px; white-space:nowrap; }
+
   #sizeBar {
-    background:#0d0d0d; border-bottom:1px solid var(--border); padding:5px 14px;
+    flex:0 0 100%; width:100%;
+    background:#0d0d0d; border:1px solid var(--border); border-radius:6px; padding:5px 10px;
     display:flex; align-items:center; gap:8px 16px; flex-wrap:wrap;
-    position:sticky; left:0; z-index:2; width:min(var(--table-w), calc(100vw - 17px));
   }
   .tf-size-group { display:flex; align-items:center; gap:8px; padding:3px 9px;
     background:var(--surface); border:1px solid var(--border); border-radius:7px; }
@@ -855,13 +900,20 @@ HTML = r"""
   .info-resizer { position:absolute; top:0; right:-5px; width:10px; height:100%; cursor:col-resize; z-index:6; touch-action:none; }
   .info-resizer:hover, .info-resizer.drag { background:rgba(59,130,246,.45); }
   body.resizing { cursor:col-resize; user-select:none; }
+  body.resizing-v { cursor:ns-resize; user-select:none; }
   .ch-tf { flex:0 0 auto; padding:5px 10px; font-size:11px; font-weight:700; letter-spacing:.8px;
     color:var(--muted); text-transform:uppercase; border-right:1px solid var(--border);
     display:flex; align-items:center; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
   .ch-tf:last-child { border-right:none; }
-  /* small gap between the 5 Min and the 1 Day chart: wheel-scroll over it = the PAGE scrolls (the charts do not zoom) */
   .ch-gap  { flex:0 0 var(--gap-w); width:var(--gap-w); background:#0d0d0d; border-right:1px solid var(--border); }
   .col-gap { flex:0 0 var(--gap-w); width:var(--gap-w); background:#050505; border-right:1px solid var(--border); }
+
+  /* hide a whole timeframe column (header + every row cell + the gap between them) */
+  body.hide-5m #chtf-5m, body.hide-5m .chart-cell[data-tf="5m"],
+  body.hide-1d #chtf-1d, body.hide-1d .chart-cell[data-tf="1d"],
+  body.hide-5m .col-gap, body.hide-1d .col-gap,
+  body.hide-5m #chgap,   body.hide-1d #chgap { display:none; }
+
   #stockTable { min-width:max-content; }
   .stock-row { display:flex; align-items:stretch; border-bottom:2px solid var(--row-sep);
     background:var(--surface); min-width:max-content; scroll-margin-top:calc(var(--head-h, 150px) + 6px); }
@@ -915,7 +967,6 @@ HTML = r"""
   .chart-cell { flex:0 0 auto; border-right:1px solid var(--border); padding:6px 6px 4px;
     display:flex; flex-direction:column; gap:0; background:var(--bg); }
   .chart-cell:last-child { border-right:none; }
-  /* the label bar always takes exactly the width of the chart below it (width:0 + min-width:100% = follows the chart, never stretches it) */
   .cell-label { font-size:9.5px; font-weight:600; letter-spacing:.8px; color:var(--muted);
     text-transform:uppercase; display:flex; align-items:center; justify-content:space-between;
     margin-bottom:3px; gap:3px 6px; flex-wrap:wrap; width:0; min-width:100%; }
@@ -941,7 +992,6 @@ HTML = r"""
   #emptyMsg { position:sticky; left:0; width:100vw; padding:60px 0; text-align:center;
     color:var(--muted); font-size:14px; display:none; }
 
-  /* ── alert banners (top centre) ── */
   #alertBox { position:fixed; top:8px; left:50%; transform:translateX(-50%); z-index:1000;
     display:flex; flex-direction:column; gap:6px; width:min(560px,94vw); pointer-events:none; }
   .alert-banner { pointer-events:auto; display:flex; align-items:center; gap:10px; cursor:pointer;
@@ -961,138 +1011,180 @@ HTML = r"""
 
 <div id="stickyHead">
 <div id="topbar">
-  <span class="brand">📈 StockDash</span>
-  <span class="mode-badge">⚡ LIVE · accepted last 5 days</span>
-  <div class="sep"></div>
-  <div class="search-wrap">
-    <input id="searchInput" type="text" placeholder="🔍 Search stock… (e.g. tcs, infy)" autocomplete="off" spellcheck="false"/>
-    <button id="searchClear" title="Clear search (Esc)">✕</button>
-  </div>
-  <div class="sep"></div>
-  <div class="sort-wrap">
-    <label>Sort:</label>
-    <select id="sortSelect">
-      <option value="az">A → Z</option>
-      <option value="change_desc">% Change: High → Low</option>
-      <option value="price_asc">Price: Low → High</option>
-      <option value="accept_date">Acceptance: Recent → Old</option>
-    </select>
-  </div>
-  <div class="sort-wrap">
-    <label>Filter:</label>
-    <select id="filterSelect">
-      <option value="all">All Stocks</option>
-      <option value="box" id="optBox">Above EMA 50 Close (5m)</option>
-      <option value="e200" id="optE200">Above 200 EMA (5m)</option>
-      <option value="both" id="optBoth">Above 200 EMA + EMA 50 Close (5m)</option>
-    </select>
-  </div>
-  <div class="sep"></div>
-  <div class="sort-wrap" title="Live-configurable EMA drawn on every 5m + 1D chart (white, thick). Also used by the 'Above EMA' filter on the 5m chart.">
-    <span class="ema-swatch" style="background:#ffffff;height:3px"></span>
-    <label style="color:#ffffff;font-weight:700">EMA:</label>
-    <label>Length</label>
-    <input id="boxEmaLen" type="number" min="1" max="500" step="1" value="50"/>
-    <label>Source</label>
-    <select id="boxEmaSrc">
-      <option value="c">Close</option>
-      <option value="o">Open</option>
-      <option value="h">High</option>
-      <option value="l">Low</option>
-    </select>
-  </div>
-  <div class="sort-wrap" title="One extra EMA line (sky blue) on every chart. Change length or source and the charts redraw instantly. 10 / 20 EMA are always shown.">
-    <span class="ema-swatch"></span>
-    <label style="color:#38bdf8;font-weight:700">Custom EMA:</label>
-    <label>Length</label>
-    <input id="customEmaLen" type="number" min="1" max="500" step="1" value="42"/>
-    <label>Source</label>
-    <select id="customEmaSrc">
-      <option value="c">Close</option>
-      <option value="o">Open</option>
-      <option value="h">High</option>
-      <option value="l">Low</option>
-    </select>
-  </div>
-  <div class="sep"></div>
-  <div class="sort-wrap" title="All visible (not hidden) charts re-fetch live data every N seconds. Rows scrolled far off-screen pause until you scroll back.">
-    <span class="live-dot" id="liveDot"></span>
-    <label style="color:#fca5a5;font-weight:700">Refresh every</label>
-    <input id="refreshSecs" type="number" min="1" max="3600" step="1" value="10"/>
-    <label>sec</label>
-    <button class="btn btn-global" id="btnLive" onclick="toggleLive()">⏸ Pause</button>
-    <span id="nextTick">—</span>
-  </div>
-  <div class="sep"></div>
-  <div class="sort-wrap" title="Switch data fetching ON / OFF per timeframe. When OFF, nothing is downloaded or updated for that timeframe (no auto refresh, no manual refresh, no screening).">
-    <label style="color:#34d399;font-weight:700">Fetch:</label>
-    <button class="btn btn-fetch" id="btnFetch5m" onclick="toggleFetch('5m')">Fetch 5m</button>
-    <button class="btn btn-fetch" id="btnFetch1d" onclick="toggleFetch('1d')">Fetch 1D</button>
-  </div>
-  <div class="sep"></div>
-  <div class="sort-wrap" title="Banner alert at the top when a stock's price rises by at least X % within the last N candles of the 5m chart (live candles only; hidden rows are not checked).">
-    <button class="btn btn-global" id="btnAlert" onclick="toggleAlert()">🔔 Alert ON</button>
-    <label>Up ≥</label>
-    <input id="alertPct" type="number" min="0.1" max="50" step="0.1" value="2"/>
-    <label>% in</label>
-    <input id="alertCandles" type="number" min="1" max="20" step="1" value="3"/>
-    <label>candles</label>
-  </div>
-  <div class="sep"></div>
-  <button class="btn btn-load" id="btnFixBlank" onclick="renderBlankCharts()" title="Fetch + draw any chart that is still blank">🧩 Render Blank Charts</button>
-  <button class="btn btn-global" id="btnRefreshAll" onclick="refreshVisible(false)" title="Fetch every shown (non-hidden) chart right now. Shift+click = full re-download">🔄 Refresh View</button>
-  <button class="btn btn-global-hard" id="btnRedownloadAll" onclick="refreshVisible(true)" title="Force a full re-download of history for every shown chart">⬇ Re-download View</button>
-  <button class="btn btn-load" id="btnUnhide" onclick="unhideAll()" title="Show every stock row you hid">👁 Show hidden (0)</button>
-  <span id="statusBadge">—</span>
-</div>
 
-<div id="sizeBar">
-  <div class="tf-size-group">
-    <span class="tf-size-label" style="color:#fbbf24">Left</span>
-    <div class="size-ctrl"><label>Pane Width</label>
-      <button class="step-btn" onclick="stepInfoW(-20)">−</button>
-      <span class="size-val" id="val-info-w">230px</span>
-      <button class="step-btn" onclick="stepInfoW(20)">+</button></div>
-    <span style="color:var(--muted);font-size:10px">or drag the handle at the right edge of the “Stock” header</span>
+  <!-- ALWAYS VISIBLE ROW (adjustable height) -->
+  <div id="mainRow">
+  <div class="tb-row">
+    <span class="brand">📈 StockDash</span>
+    <span class="mode-badge">⚡ LIVE · accepted last 5 days</span>
+    <div class="sep"></div>
+    <div class="search-wrap">
+      <input id="searchInput" type="text" placeholder="🔍 Search stock… (e.g. tcs, infy)" autocomplete="off" spellcheck="false"/>
+      <button id="searchClear" title="Clear search (Esc)">✕</button>
+    </div>
+    <div class="sep"></div>
+    <div class="sort-wrap">
+      <label>Sort:</label>
+      <select id="sortSelect">
+        <option value="az">A → Z</option>
+        <option value="change_desc">% Change: High → Low</option>
+        <option value="price_asc">Price: Low → High</option>
+        <option value="accept_date">Acceptance: Recent → Old</option>
+      </select>
+    </div>
+    <div class="sort-wrap" title="Filters work on the data already loaded - nothing is downloaded when you pick one. The list is re-filtered with fresh data after every refresh cycle.">
+      <label>Filter:</label>
+      <select id="filterSelect">
+        <option value="all">All Stocks</option>
+        <option value="box" id="optBox">Above EMA 50 Low (5m)</option>
+        <option value="e200" id="optE200">Above 200 EMA (5m)</option>
+        <option value="both" id="optBoth">Above 200 EMA + EMA 50 Low (5m)</option>
+      </select>
+    </div>
+    <div class="sep"></div>
+
+    <!-- live controls: always visible, small -->
+    <div class="sort-wrap mini" title="All visible (not hidden) charts re-fetch live data every N seconds. Rows scrolled far off-screen pause until you scroll back.">
+      <span class="live-dot" id="liveDot"></span>
+      <label style="color:#fca5a5;font-weight:700">Refresh</label>
+      <input id="refreshSecs" type="number" min="1" max="3600" step="1" value="10"/>
+      <label>sec</label>
+      <button class="btn btn-global" id="btnLive" onclick="toggleLive()">⏸ Pause</button>
+      <span id="nextTick">—</span>
+    </div>
+    <div class="sep"></div>
+    <div class="sort-wrap mini">
+      <button class="btn btn-load" id="btnFixBlank" onclick="renderBlankCharts()" title="Fetch + draw any chart that is still blank">🧩 Render Blank Charts</button>
+      <button class="btn btn-global" id="btnRefreshAll" onclick="refreshVisible(false)" title="Fetch every shown (non-hidden) chart right now. Shift+click = full re-download">🔄 Refresh View</button>
+      <button class="btn btn-global-hard" id="btnRedownloadAll" onclick="refreshVisible(true)" title="Force a full re-download of history for every shown chart">⬇ Re-download View</button>
+      <button class="btn btn-load" id="btnUnhide" onclick="unhideAll()" title="Show every stock row you hid">👁 Show hidden (0)</button>
+    </div>
+    <div class="sep"></div>
+    <div class="sort-wrap mini" title="Hide a whole timeframe column. A hidden column is not fetched or updated until you show it again.">
+      <button class="btn btn-hidecol" id="btnHide5m" onclick="toggleCol('5m')">🙈 Hide 5m column</button>
+      <button class="btn btn-hidecol" id="btnHide1d" onclick="toggleCol('1d')">🙈 Hide 1D column</button>
+    </div>
+    <div class="sep"></div>
+    <button class="btn btn-hidebar mini" id="btnToggleBar" onclick="toggleTopExtra()" title="Hide / show the other controls (Fetch 5m / 1D / 1D Fyers, Alert, both EMA boxes, pane / canvas sizes)">▲ Hide controls</button>
+    <div class="h-ctrl" id="rCtrl" title="Height of this top row. You can also drag the handle right below this row. Double-click the handle = auto height.">
+      <label>Top row</label>
+      <button class="step-btn" onclick="stepRowH(-20)">−</button>
+      <span class="size-val" id="val-row-h">auto</span>
+      <button class="step-btn" onclick="stepRowH(20)">+</button>
+    </div>
+    <div class="h-ctrl" id="hCtrl" title="Height of the controls panel. You can also drag the handle at the bottom edge of this bar. Double-click the handle = auto height.">
+      <label>Controls</label>
+      <button class="step-btn" onclick="stepExtraH(-20)">−</button>
+      <span class="size-val" id="val-extra-h">auto</span>
+      <button class="step-btn" onclick="stepExtraH(20)">+</button>
+    </div>
+    <span id="statusBadge">—</span>
   </div>
-  <div class="tf-size-group" title="Empty space between the 5 Min and the 1 Day chart. Put the mouse here and use the wheel to scroll the page without zooming a chart.">
-    <span class="tf-size-label" style="color:#a78bfa">Gap</span>
-    <div class="size-ctrl"><label>after 5m</label>
-      <button class="step-btn" onclick="stepGap(-10)">−</button>
-      <span class="size-val" id="val-gap">40px</span>
-      <button class="step-btn" onclick="stepGap(10)">+</button></div>
   </div>
-  <div class="tf-size-group">
-    <span class="tf-size-label" style="color:#f472b6">5m</span>
-    <div class="size-ctrl"><label>Canvas Width</label>
-      <button class="step-btn" onclick="stepSize('5m','width',-40)">−</button>
-      <span class="size-val" id="val-5m-width">500px</span>
-      <button class="step-btn" onclick="stepSize('5m','width',40)">+</button></div>
-    <div class="size-ctrl"><label>Canvas Height</label>
-      <button class="step-btn" onclick="stepSize('5m','h',-30)">−</button>
-      <span class="size-val" id="val-5m-h">320px</span>
-      <button class="step-btn" onclick="stepSize('5m','h',30)">+</button></div>
-    <button class="btn-sm" onclick="applyAll('5m')">Apply to all 5m</button>
+
+  <div id="rowResizer" title="Drag to change the top row height · double-click = auto"></div>
+
+  <!-- HIDEABLE PANEL -->
+  <div id="topExtra">
+    <div class="sort-wrap" title="Switch data fetching ON / OFF per timeframe. When OFF, nothing is downloaded or updated for that timeframe (no auto refresh, no manual refresh, no screening).">
+      <label style="color:#34d399;font-weight:700">Fetch:</label>
+      <button class="btn btn-fetch" id="btnFetch5m" onclick="toggleFetch('5m')">Fetch 5m</button>
+      <button class="btn btn-fetch" id="btnFetch1d" onclick="toggleFetch('1d')">Fetch 1D</button>
+      <button class="btn btn-fyers1d" id="btnFyers1d" onclick="fetch1dFyers()" title="ONE-TIME download of the 1D history for every shown chart from Fyers (Yahoo only if Fyers fails). Uses the same Fyers time delay (FYERS_SLEEP) as the 5m charts, so it can take a while.">⬇ 1D Fyers</button>
+    </div>
+    <div class="sep"></div>
+
+    <div class="sort-wrap mini" title="Banner alert at the top when a stock's price rises by at least X % within the last N candles of the 5m chart (live candles only; hidden rows are not checked).">
+      <button class="btn btn-global" id="btnAlert" onclick="toggleAlert()">🔔 Alert ON</button>
+      <label>Up ≥</label>
+      <input id="alertPct" type="number" min="0.1" max="50" step="0.1" value="2"/>
+      <label>% in</label>
+      <input id="alertCandles" type="number" min="1" max="20" step="1" value="3"/>
+      <label>candles</label>
+    </div>
+    <div class="sep"></div>
+
+    <div class="sort-wrap" title="Live-configurable EMA drawn on every 5m + 1D chart (white, thick). Also used by the 'Above EMA' filter on the 5m chart.">
+      <span class="ema-swatch" style="background:#ffffff;height:3px"></span>
+      <label style="color:#ffffff;font-weight:700">EMA:</label>
+      <label>Length</label>
+      <input id="boxEmaLen" type="number" min="1" max="500" step="1" value="50"/>
+      <label>Source</label>
+      <select id="boxEmaSrc">
+        <option value="c">Close</option>
+        <option value="o">Open</option>
+        <option value="h">High</option>
+        <option value="l" selected>Low</option>
+      </select>
+    </div>
+    <div class="sep"></div>
+
+    <div class="sort-wrap" title="One extra EMA line (sky blue) on every chart. Change length or source and the charts redraw instantly. 10 / 20 EMA are always shown.">
+      <span class="ema-swatch"></span>
+      <label style="color:#38bdf8;font-weight:700">Custom EMA:</label>
+      <label>Length</label>
+      <input id="customEmaLen" type="number" min="1" max="500" step="1" value="200"/>
+      <label>Source</label>
+      <select id="customEmaSrc">
+        <option value="c">Close</option>
+        <option value="o">Open</option>
+        <option value="h">High</option>
+        <option value="l" selected>Low</option>
+      </select>
+    </div>
+
+    <!-- PANE / GAP / CANVAS SIZE CONTROLS -->
+    <div id="sizeBar">
+      <div class="tf-size-group">
+        <span class="tf-size-label" style="color:#fbbf24">Left</span>
+        <div class="size-ctrl"><label>Pane Width</label>
+          <button class="step-btn" onclick="stepInfoW(-20)">−</button>
+          <span class="size-val" id="val-info-w">230px</span>
+          <button class="step-btn" onclick="stepInfoW(20)">+</button></div>
+        <span style="color:var(--muted);font-size:10px">or drag the handle at the right edge of the “Stock” header</span>
+      </div>
+      <div class="tf-size-group" title="Empty space between the 5 Min and the 1 Day chart. Put the mouse here and use the wheel to scroll the page without zooming a chart.">
+        <span class="tf-size-label" style="color:#a78bfa">Gap</span>
+        <div class="size-ctrl"><label>after 5m</label>
+          <button class="step-btn" onclick="stepGap(-10)">−</button>
+          <span class="size-val" id="val-gap">40px</span>
+          <button class="step-btn" onclick="stepGap(10)">+</button></div>
+      </div>
+      <div class="tf-size-group">
+        <span class="tf-size-label" style="color:#f472b6">5m</span>
+        <div class="size-ctrl"><label>Canvas Width</label>
+          <button class="step-btn" onclick="stepSize('5m','width',-40)">−</button>
+          <span class="size-val" id="val-5m-width">820px</span>
+          <button class="step-btn" onclick="stepSize('5m','width',40)">+</button></div>
+        <div class="size-ctrl"><label>Canvas Height</label>
+          <button class="step-btn" onclick="stepSize('5m','h',-30)">−</button>
+          <span class="size-val" id="val-5m-h">500px</span>
+          <button class="step-btn" onclick="stepSize('5m','h',30)">+</button></div>
+        <button class="btn-sm" onclick="applyAll('5m')">Apply to all 5m</button>
+      </div>
+      <div class="tf-size-group">
+        <span class="tf-size-label" style="color:#34d399">1D</span>
+        <div class="size-ctrl"><label>Canvas Width</label>
+          <button class="step-btn" onclick="stepSize('1d','width',-40)">−</button>
+          <span class="size-val" id="val-1d-width">820px</span>
+          <button class="step-btn" onclick="stepSize('1d','width',40)">+</button></div>
+        <div class="size-ctrl"><label>Canvas Height</label>
+          <button class="step-btn" onclick="stepSize('1d','h',-30)">−</button>
+          <span class="size-val" id="val-1d-h">500px</span>
+          <button class="step-btn" onclick="stepSize('1d','h',30)">+</button></div>
+        <button class="btn-sm" onclick="applyAll('1d')">Apply to all 1D</button>
+      </div>
+    </div>
   </div>
-  <div class="tf-size-group">
-    <span class="tf-size-label" style="color:#34d399">1D</span>
-    <div class="size-ctrl"><label>Canvas Width</label>
-      <button class="step-btn" onclick="stepSize('1d','width',-40)">−</button>
-      <span class="size-val" id="val-1d-width">500px</span>
-      <button class="step-btn" onclick="stepSize('1d','width',40)">+</button></div>
-    <div class="size-ctrl"><label>Canvas Height</label>
-      <button class="step-btn" onclick="stepSize('1d','h',-30)">−</button>
-      <span class="size-val" id="val-1d-h">320px</span>
-      <button class="step-btn" onclick="stepSize('1d','h',30)">+</button></div>
-    <button class="btn-sm" onclick="applyAll('1d')">Apply to all 1D</button>
-  </div>
+
+  <div id="tbResizer" title="Drag to change the controls panel height · double-click = auto"></div>
 </div>
 
 <div id="colHeader">
   <div class="ch-info">Stock<div class="info-resizer" id="infoResizer" title="Drag to change the left pane width"></div></div>
-  <div class="ch-tf" id="chtf-5m" style="width:515px">5 Min · Live (5+ trading days)</div>
+  <div class="ch-tf" id="chtf-5m" style="width:835px">5 Min · Live (5+ trading days)</div>
   <div class="ch-gap" id="chgap"></div>
-  <div class="ch-tf" id="chtf-1d" style="width:514px">1 Day · Live</div>
+  <div class="ch-tf" id="chtf-1d" style="width:834px">1 Day · Live</div>
 </div>
 
 </div><!-- /stickyHead -->
@@ -1109,32 +1201,34 @@ const ENTRIES = {{ entries | tojson }};
 const TF_LIST = ['5m','1d'];
 const TF_NAME = { '5m': '5 Min', '1d': '1 Day' };
 const PAGE_SIZE = 50;
-const APPLY_TTL = 15;              // after Filter / Sort: reuse server data that is up to 15 s old instead of downloading again
-const SCREEN_FRESH_MS = 30000;     // screening results (price / % / EMA flags) are reused for 30 s
+const SCREEN_FRESH_MS = 30000;
 const entryMap = {};
 const eventsByName = {};
 ENTRIES.forEach(e => { entryMap[e.id] = e; (eventsByName[e.name] = eventsByName[e.name] || []).push(e); });
-// ONE chart row per stock: ENTRIES is sorted by stock, then accepted date (newest first) -> the first one of each stock is kept
 const UNIQUE = [];
 (function () { const seen = new Set(); ENTRIES.forEach(e => { if (!seen.has(e.name)) { seen.add(e.name); UNIQUE.push(e); } }); })();
 
-// ── EMA / live / alert settings (saved in the browser) ──
 const CUSTOM_EMA_COLOR = '#38bdf8';
 const SRC_LABEL = { c: 'Close', o: 'Open', h: 'High', l: 'Low' };
-const customEma = { len: 42, src: 'c' };
-const boxEma = { len: 50, src: 'c' };          // each EMA has its OWN source
+const customEma = { len: 200, src: 'l' };      // blue line  : EMA 200 Low
+const boxEma    = { len: 50,  src: 'l' };      // white line : EMA 50  Low
 const live = { on: true, secs: 10 };
-const FETCH_DEFAULTS = {{ fetch_defaults | tojson }};     // from FETCH_5M_DEFAULT / FETCH_1D_DEFAULT in the Python file
-const fetchCfg = { '5m': !!FETCH_DEFAULTS['5m'], '1d': !!FETCH_DEFAULTS['1d'] };   // NOT remembered: every page load starts from the defaults
+const FETCH_DEFAULTS = {{ fetch_defaults | tojson }};
+const fetchCfg = { '5m': !!FETCH_DEFAULTS['5m'], '1d': !!FETCH_DEFAULTS['1d'] };
+const colHidden = { '5m': false, '1d': false };
 const alertCfg = { on: true, pct: 2, n: 3 };
-const ALERT_COOLDOWN_MS = 15 * 60 * 1000;      // same stock is not announced again within 15 minutes
-const ALERT_SHOW_MS = 30 * 1000;               // banner stays 30 s (click it to jump to the stock, x to close)
+const ALERT_COOLDOWN_MS = 15 * 60 * 1000;
+const ALERT_SHOW_MS = 30 * 1000;
 let infoW = 230;
-let gapW = 40;                                 // gap between the 5m and the 1D chart
+let gapW = 40;
+let extraHidden = false;
+let extraH = null;
+let rowH = null;
 try {
-  const saved = JSON.parse(localStorage.getItem('customEma') || 'null');
+  // new storage keys (…2) so older saved EMA values (42 / 50 Close) do not override the new defaults 200 Low / 50 Low
+  const saved = JSON.parse(localStorage.getItem('customEma2') || 'null');
   if (saved && saved.len >= 1 && saved.len <= 500 && SRC_LABEL[saved.src]) { customEma.len = Math.round(saved.len); customEma.src = saved.src; }
-  const sb = JSON.parse(localStorage.getItem('boxEma') || 'null');
+  const sb = JSON.parse(localStorage.getItem('boxEma2') || 'null');
   if (sb && sb.len >= 1 && sb.len <= 500) { boxEma.len = Math.round(sb.len); if (SRC_LABEL[sb.src]) boxEma.src = sb.src; }
   const sl = JSON.parse(localStorage.getItem('liveCfg') || 'null');
   if (sl && sl.secs >= 1 && sl.secs <= 3600) live.secs = Math.round(sl.secs);
@@ -1148,6 +1242,13 @@ try {
   if (iw >= 160 && iw <= 700) infoW = Math.round(iw);
   const gwRaw = localStorage.getItem('gapW');
   if (gwRaw !== null && Number(gwRaw) >= 0 && Number(gwRaw) <= 300) gapW = Math.round(Number(gwRaw));
+  extraHidden = localStorage.getItem('tbHidden') === '1';
+  const eh = localStorage.getItem('tbExtraH');
+  if (eh !== null && Number(eh) >= 30 && Number(eh) <= 600) extraH = Math.round(Number(eh));
+  const rh = localStorage.getItem('tbRowH');
+  if (rh !== null && Number(rh) >= 30 && Number(rh) <= 600) rowH = Math.round(Number(rh));
+  const ch = JSON.parse(localStorage.getItem('colHidden') || 'null');
+  if (ch) { colHidden['5m'] = !!ch['5m']; colHidden['1d'] = !!ch['1d']; }
 } catch (err) {}
 document.getElementById('customEmaLen').value = customEma.len;
 document.getElementById('customEmaSrc').value = customEma.src;
@@ -1157,20 +1258,19 @@ document.getElementById('refreshSecs').value = live.secs;
 document.getElementById('alertPct').value = alertCfg.pct;
 document.getElementById('alertCandles').value = alertCfg.n;
 
-// ── hidden STOCK ROWS (remembered in the browser, key = stock|accepted date) ──
 let hiddenSet = new Set();
 try { hiddenSet = new Set(JSON.parse(localStorage.getItem('hiddenRows') || '[]')); } catch (err) {}
 function hkey(id) { const e = entryMap[id]; return `${e.name}|${e.acc}`; }
-function isHidden(id) { return hiddenSet.has(hkey(id)); }          // (a 2nd argument, if passed, is ignored)
+function isHidden(id) { return hiddenSet.has(hkey(id)); }
 function saveHidden() { try { localStorage.setItem('hiddenRows', JSON.stringify([...hiddenSet])); } catch (err) {} updateHiddenCount(); }
 function updateHiddenCount() {
   document.getElementById('btnUnhide').textContent = `👁 Show hidden (${hiddenSet.size})`;
 }
 
-const chartData = {};      // `${name}_${tf}` -> latest data from server
+const chartData = {};
 const fundMap   = {};
-const chartReg  = {};      // `${id}_${tf}` -> chart + series
-const inView    = new Set();   // row ids close to the viewport (only these are live-updated)
+const chartReg  = {};
+const inView    = new Set();
 let filterMode = 'all', sortMode = 'az';
 let searchTerms = [];
 let viewList = [];
@@ -1178,23 +1278,134 @@ let shownCount = 0;
 let screenDone = false, screenPromise = null;
 let screenAt = 0, screenKey = '';
 
-const sizeState = { '5m': { width:500, h:320 }, '1d': { width:500, h:320 } };
+// default canvas for both timeframes: 820 x 500
+const sizeState = { '5m': { width:820, h:500 }, '1d': { width:820, h:500 } };
 
-function setStatus(msg) { document.getElementById('statusBadge').textContent = msg; }
+function setStatus(msg) { const el = document.getElementById('statusBadge'); el.textContent = msg; el.title = msg; }
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 function shownEntries() { return viewList.slice(0, shownCount); }
 function hms() { return new Date().toTimeString().slice(0, 8); }
 function dateOf(t) { return typeof t === 'number' ? new Date(t * 1000).toISOString().slice(0, 10) : t; }
 function fmtCandle(t) { return typeof t === 'number' ? new Date(t * 1000).toISOString().slice(5, 16).replace('T', ' ') : t; }
 
-// column headers (5 Min / 1 Day) follow the chart canvas width.  cell = chart + 2 (chart border) + 12 (padding) + 1 (cell border; 0 on the last cell)
+// ── Top bar: hide / show the controls panel + adjustable heights (top row AND controls panel) ──
+function applyTopExtra() {
+  const box = document.getElementById('topExtra');
+  const btn = document.getElementById('btnToggleBar');
+  const rz  = document.getElementById('tbResizer');
+  const hc  = document.getElementById('hCtrl');
+  box.classList.toggle('collapsed', extraHidden);
+  rz.classList.toggle('off', extraHidden);
+  hc.style.display = extraHidden ? 'none' : 'flex';
+  btn.textContent = extraHidden ? '▼ Show controls' : '▲ Hide controls';
+  if (extraH == null) { box.style.height = ''; box.style.maxHeight = ''; }
+  else { box.style.height = extraH + 'px'; box.style.maxHeight = ''; }
+  document.getElementById('val-extra-h').textContent = extraH == null ? 'auto' : extraH + 'px';
+}
+function toggleTopExtra() {
+  extraHidden = !extraHidden;
+  try { localStorage.setItem('tbHidden', extraHidden ? '1' : '0'); } catch (err) {}
+  applyTopExtra();
+}
+function setExtraH(px) {
+  if (px == null) {
+    extraH = null;
+    try { localStorage.removeItem('tbExtraH'); } catch (err) {}
+  } else {
+    extraH = Math.max(30, Math.min(600, Math.round(px)));
+    try { localStorage.setItem('tbExtraH', String(extraH)); } catch (err) {}
+  }
+  applyTopExtra();
+}
+function stepExtraH(d) {
+  const box = document.getElementById('topExtra');
+  const base = extraH != null ? extraH : box.offsetHeight;
+  setExtraH(base + d);
+}
+
+// top row height
+function applyRowH() {
+  const box = document.getElementById('mainRow');
+  box.style.height = rowH == null ? '' : rowH + 'px';
+  document.getElementById('val-row-h').textContent = rowH == null ? 'auto' : rowH + 'px';
+}
+function setRowH(px) {
+  if (px == null) {
+    rowH = null;
+    try { localStorage.removeItem('tbRowH'); } catch (err) {}
+  } else {
+    rowH = Math.max(30, Math.min(600, Math.round(px)));
+    try { localStorage.setItem('tbRowH', String(rowH)); } catch (err) {}
+  }
+  applyRowH();
+}
+function stepRowH(d) {
+  const box = document.getElementById('mainRow');
+  const base = rowH != null ? rowH : box.offsetHeight;
+  setRowH(base + d);
+}
+
+function makeVResizer(handleId, boxId, getH, setH) {
+  const h = document.getElementById(handleId);
+  const box = document.getElementById(boxId);
+  let startY = 0, startH = 0, dragging = false;
+  h.addEventListener('pointerdown', ev => {
+    dragging = true; startY = ev.clientY; startH = box.offsetHeight;
+    h.setPointerCapture(ev.pointerId); h.classList.add('drag'); document.body.classList.add('resizing-v');
+    ev.preventDefault();
+  });
+  h.addEventListener('pointermove', ev => { if (dragging) setH(startH + (ev.clientY - startY)); });
+  const stop = ev => {
+    if (!dragging) return;
+    dragging = false; h.classList.remove('drag'); document.body.classList.remove('resizing-v');
+    try { h.releasePointerCapture(ev.pointerId); } catch (err) {}
+  };
+  h.addEventListener('pointerup', stop);
+  h.addEventListener('pointercancel', stop);
+  h.addEventListener('dblclick', () => setH(null));
+}
+makeVResizer('tbResizer', 'topExtra', null, setExtraH);
+makeVResizer('rowResizer', 'mainRow', null, setRowH);
+
 function syncHeader() {
   const h5 = document.getElementById('chtf-5m'), h1 = document.getElementById('chtf-1d');
   if (h5) h5.style.width = (sizeState['5m'].width + 15) + 'px';
   if (h1) h1.style.width = (sizeState['1d'].width + 14) + 'px';
-  // top bar / size bar width = left pane + 5m cell + gap + 1D cell
-  const total = infoW + (sizeState['5m'].width + 15) + gapW + (sizeState['1d'].width + 14);
+  const w5 = colHidden['5m'] ? 0 : (sizeState['5m'].width + 15);
+  const w1 = colHidden['1d'] ? 0 : (sizeState['1d'].width + 14);
+  const gp = (colHidden['5m'] || colHidden['1d']) ? 0 : gapW;
+  // never narrower than 1000px, so the top bar stays usable even when both columns are hidden
+  const total = Math.max(1000, infoW + w5 + gp + w1);
   document.documentElement.style.setProperty('--table-w', total + 'px');
+}
+
+// ── Hide / show a whole timeframe column ──
+function applyColVis() {
+  document.body.classList.toggle('hide-5m', colHidden['5m']);
+  document.body.classList.toggle('hide-1d', colHidden['1d']);
+  for (const tf of TF_LIST) {
+    const b = document.getElementById('btnHide' + tf);
+    if (!b) continue;
+    b.textContent = colHidden[tf] ? `👁 Show ${FETCH_LABEL[tf]} column` : `🙈 Hide ${FETCH_LABEL[tf]} column`;
+    b.classList.toggle('is-hidden', colHidden[tf]);
+  }
+  syncHeader();
+}
+async function toggleCol(tf) {
+  colHidden[tf] = !colHidden[tf];
+  try { localStorage.setItem('colHidden', JSON.stringify(colHidden)); } catch (err) {}
+  applyColVis();
+  if (colHidden[tf]) { setStatus(`🙈 ${TF_NAME[tf]} column hidden — it is not fetched or updated until you show it again`); return; }
+  for (const key of Object.keys(chartReg)) {          // charts drawn while hidden: give them their size back
+    const [idStr, t] = key.split('_');
+    if (t === tf) { try { chartReg[key].chart.resize(sizeState[tf].width, sizeState[tf].h); } catch (err) {} }
+  }
+  const jobs = collectJobs(shownEntries(), { inViewOnly: true, blankOrCached: true, onlyTf: tf });
+  if (!jobs.length) { setStatus(`👁 ${TF_NAME[tf]} column shown`); return; }
+  setStatus(`👁 ${TF_NAME[tf]} column shown — loading ${jobs.length} chart feed(s)…`);
+  let ok = 0;
+  await runPool(jobs, 6, async j => { if (await refreshJob(j)) ok++; });
+  setStatus(`👁 ${TF_NAME[tf]} column shown ✓ ${hms()} — ${ok}/${jobs.length} feeds loaded`);
 }
 
 function stepSize(tf, dim, delta) {
@@ -1215,11 +1426,10 @@ function applyAll(tf) {
     const reg = chartReg[`${e.id}_${tf}`];
     if (reg) { reg.chart.resize(sizeState[tf].width, sizeState[tf].h); }
   }
-  syncHeader();            // the per-chart top labels follow their chart automatically (CSS), the column header is synced here
+  syncHeader();
   setStatus(`Applied canvas size to all visible ${tf} charts`);
 }
 
-// ── Left pane width (adjustable) ──
 function setInfoW(px) {
   infoW = Math.max(160, Math.min(700, Math.round(px)));
   document.documentElement.style.setProperty('--info-w', infoW + 'px');
@@ -1229,7 +1439,6 @@ function setInfoW(px) {
 }
 function stepInfoW(d) { setInfoW(infoW + d); }
 
-// ── Gap between the 5m and the 1D chart ──
 function setGapW(px) {
   gapW = Math.max(0, Math.min(300, Math.round(px)));
   document.documentElement.style.setProperty('--gap-w', gapW + 'px');
@@ -1267,7 +1476,6 @@ function makeStockLinks(name) {
     </div>`;
 }
 
-// ── Events panel ──
 function setActiveEvent(id, evId) {
   const list = document.getElementById(`evlist-${id}`);
   if (!list) return;
@@ -1300,7 +1508,6 @@ function eventItemHTML(ev) {
   </div>`;
 }
 
-// ── Fundamentals (read-only, from cache file) ────────────────
 async function fetchAllFundamentals() {
   try {
     const r = await fetch('/api/fundamentals_all');
@@ -1354,7 +1561,6 @@ function renderFundamentals(id, d) {
     ${row('EPS Trend', epsVal)}${row('EPS History', epsHistStr || null)}${row('Margin', marginVal)}`;
 }
 
-// ── Row scaffolding: ONE ROW PER ENTRY ──
 function tradeBadge(t) {
   if (!t) return '';
   let color = '#9ca3af', bg = '#1a1a1a', border = '#2a2a2a';
@@ -1384,9 +1590,8 @@ function moveBadge(v) {
   return `<span style="font-size:9px;font-weight:700;padding:0 5px;border-radius:3px;color:${color};background:${bg};border:1px solid ${border};white-space:nowrap">${v}</span>`;
 }
 
-// ── Fetch toggles (5m / 1D): when OFF nothing is downloaded for that timeframe ──
 const FETCH_LABEL = { '5m': '5m', '1d': '1D' };
-function fetchOffMsg(tf) { return `⏸ ${TF_NAME[tf]} fetch is OFF — click “Fetch ${FETCH_LABEL[tf]}” in the top bar to load it`; }
+function fetchOffMsg(tf) { return `⏸ ${TF_NAME[tf]} fetch is OFF — click “Fetch ${FETCH_LABEL[tf]}” in the controls panel to load it`; }
 function updateFetchUI() {
   for (const tf of TF_LIST) {
     const b = document.getElementById('btnFetch' + tf);
@@ -1424,12 +1629,36 @@ async function toggleFetch(tf) {
   if (!screenDone || needsScreenView()) rescreen().then(() => { updateShownQuotes(); if (needsScreenView()) refreshView(false); });
 }
 
+// ── "1D Fyers": ONE-TIME 1D history download from Fyers for every shown chart (server applies the same FYERS_SLEEP delay as 5m) ──
+let fy1dRunning = false;
+async function fetch1dFyers() {
+  if (fy1dRunning) { setStatus('1D Fyers download is already running…'); return; }
+  const jobs = collectJobs(shownEntries(), { onlyTf: '1d', force: true });
+  if (!jobs.length) { setStatus('1D Fyers: no visible charts to download'); return; }
+  fy1dRunning = true;
+  const btn = document.getElementById('btnFyers1d');
+  btn.classList.add('loading');
+  let done = 0, ok = 0, fy = 0, yh = 0;
+  try {
+    setStatus(`⬇ 1D Fyers: 0/${jobs.length} (Fyers delay applies, this takes a while)…`);
+    await runPool(jobs, 4, async j => {
+      if (await refreshJob(j, true, null, 'fyers')) ok++;
+      const d = chartData[`${j.name}_1d`];
+      if (d && d.source === 'Fyers') fy++; else if (d && d.source === 'Yahoo') yh++;
+      done++;
+      setStatus(`⬇ 1D Fyers: ${done}/${jobs.length} · Fyers ${fy} · Yahoo fallback ${yh}…`);
+    });
+    setStatus(`1D Fyers done ✓ ${hms()} — ${ok}/${jobs.length} loaded · Fyers ${fy} · Yahoo fallback ${yh}`);
+  } finally { fy1dRunning = false; btn.classList.remove('loading'); }
+}
+
 const REFRESH_TITLE = 'Refresh this chart now. Shift+click = full re-download of history';
 
 function chartCell(e, tf) {
   const id = e.id;
   const cell = document.createElement('div');
   cell.className = 'chart-cell'; cell.id = `cell-${id}-${tf}`;
+  cell.dataset.tf = tf;
   cell.innerHTML = `
     <div class="cell-label">
       <span class="cell-title">
@@ -1459,7 +1688,7 @@ function buildRow(e) {
   const chgCls = pch != null ? (pch >= 0 ? 'chg-up' : 'chg-dn') : '';
   const volTxt = e.ltp != null ? 'Vol: ' + (e.vol || 0).toLocaleString() : '';
 
-  if (isHidden(id)) {                       // compact row: both charts hidden, nothing is fetched for it
+  if (isHidden(id)) {
     row.className = 'stock-row row-hidden';
     row.innerHTML = `
       <div class="info-strip" id="info-${id}">
@@ -1500,7 +1729,7 @@ function buildRow(e) {
     </div>`;
   for (const tf of TF_LIST) {
     row.appendChild(chartCell(e, tf));
-    if (tf === '5m') {                       // small gap after the 5 Min chart: wheel-scroll here moves the page, not the chart
+    if (tf === '5m') {
       const g = document.createElement('div');
       g.className = 'col-gap';
       g.title = 'Scroll here to move the page up / down without zooming a chart';
@@ -1510,7 +1739,6 @@ function buildRow(e) {
   return row;
 }
 
-// ── helpers ──────────────────────────────────────────────────
 function disposeChart(key) {
   const reg = chartReg[key];
   if (reg && reg.chart) { try { reg.chart.remove(); } catch(e) {} }
@@ -1521,7 +1749,6 @@ function showPending(id, tf, msg) {
   if (c) c.innerHTML = `<div class="chart-pending" style="width:100%;height:100%">${msg}</div>`;
 }
 
-// Standard EMA (seeded with the first value, first span-1 points hidden) - same maths as the server
 function calcEMA(vals, span) {
   const k = 2 / (span + 1);
   let e = null;
@@ -1531,7 +1758,6 @@ function calcEMA(vals, span) {
   });
 }
 
-// Pivots from the previous period: 5m -> previous trading day, 1D -> previous month (Fibonacci levels)
 function calcPivots(d, tf) {
   const T = d.times, n = T.length; if (n < 2) return null;
   const keyOf = t => { const s = dateOf(t);
@@ -1550,7 +1776,6 @@ function calcPivots(d, tf) {
   return { PP, R1:PP+0.382*diff, R2:PP+0.618*diff, R3:PP+1.0*diff, S1:PP-0.382*diff, S2:PP-0.618*diff, S3:PP-1.0*diff };
 }
 
-// ── Session breaks (5m only): thin dotted vertical line between two trading days ──
 class SessionBreaks {
   constructor() {
     this._pairs = []; this._chart = null; this._req = null;
@@ -1582,8 +1807,6 @@ class SessionBreaks {
   }
 }
 
-// ── Supertrend (14,2): each trend is drawn as its OWN polyline on the canvas.
-//    Green/red never touch each other and nothing is stretched across a flip. ──
 class SupertrendLines {
   constructor() {
     this._segs = []; this._chart = null; this._series = null; this._req = null;
@@ -1616,7 +1839,6 @@ class SupertrendLines {
     });
   }
 }
-// consecutive candles with a value = one segment; a candle without a value (other trend) ends it
 function stSegments(T, g, r) {
   const segs = [];
   const run = (arr, color) => {
@@ -1632,7 +1854,6 @@ function stSegments(T, g, r) {
   return segs;
 }
 
-// ── Zoom keeping across live updates ──
 function captureView(reg) {
   try {
     const range = reg.chart.timeScale().getVisibleLogicalRange();
@@ -1641,7 +1862,7 @@ function captureView(reg) {
 }
 function restoreView(reg, view, newLast) {
   let from = view.from, to = view.to;
-  if (to >= reg.last - 0.5) { const shift = newLast - reg.last; from += shift; to += shift; }   // was following the latest candle → keep following
+  if (to >= reg.last - 0.5) { const shift = newLast - reg.last; from += shift; to += shift; }
   try { reg.chart.timeScale().setVisibleLogicalRange({ from, to }); } catch (err) {}
 }
 
@@ -1668,7 +1889,7 @@ function createChartReg(container, tf) {
   const reg = {
     chart, candleSeries, volSeries,
     ema20: line('#fbbf24', 1), ema10: line('#a5b4fc', 1),
-    emaBox: line('#ffffff', 2),                  // configurable EMA (own length + own source)
+    emaBox: line('#ffffff', 2),
     emaCustom: line(CUSTOM_EMA_COLOR, 1.5),
     st: null,
     priceLines: [], initialized: false, last: 0, sessions: null,
@@ -1690,7 +1911,6 @@ function lineData(T, arr) {
   return out;
 }
 
-// Draw / update one chart from the latest server data. Keeps the user's zoom.
 function drawChart(id, tf, d) {
   const container = document.getElementById(`chartdiv-${id}-${tf}`);
   if (!container || !d || d.error || !d.times || !d.times.length) return;
@@ -1715,7 +1935,7 @@ function drawChart(id, tf, d) {
   reg.emaCustom.setData(lineData(T, calcEMA(d[customEma.src], customEma.len)));
   if (reg.st) reg.st.setSegments(stSegments(T, d.st_green, d.st_red));
 
-  if (tf === '5m' && reg.sessions) {          // a break wherever the date changes from one candle to the next
+  if (tf === '5m' && reg.sessions) {
     const pairs = [];
     for (let i = 1; i < n; i++) if (dateOf(T[i]) !== dateOf(T[i - 1])) pairs.push([T[i - 1], T[i]]);
     reg.sessions.setPairs(pairs);
@@ -1734,9 +1954,9 @@ function drawChart(id, tf, d) {
     });
   }
 
-  if (tf === '1d') {          // CM / ACC markers of this row's own event
+  if (tf === '1d') {
     const markers = [], seenM = new Set();
-    for (const ev of (eventsByName[e.name] || [e])) {          // every CM / ACC date of this stock
+    for (const ev of (eventsByName[e.name] || [e])) {
       if (ev.cm && T.includes(ev.cm) && !seenM.has('c' + ev.cm))   { seenM.add('c' + ev.cm);  markers.push({ time: ev.cm,  position: 'belowBar', color: '#d97706', shape: 'arrowUp',   text: 'CM' }); }
       if (ev.acc && T.includes(ev.acc) && !seenM.has('a' + ev.acc)) { seenM.add('a' + ev.acc); markers.push({ time: ev.acc, position: 'aboveBar', color: '#22d3ee', shape: 'arrowDown', text: 'ACC' }); }
     }
@@ -1787,8 +2007,7 @@ function updateQuoteDom(id, e) {
   volEl.textContent = 'Vol: ' + (e.vol || 0).toLocaleString();
 }
 
-// ── Alert banner: price up >= X % within the last N candles (5m) ──
-const alertLast = {};      // stock name -> time (ms) of the last banner
+const alertLast = {};
 function beep() {
   try {
     const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
@@ -1824,10 +2043,10 @@ function showBanner(name, pct, k, ltp) {
 function checkAlert(name, d) {
   if (!alertCfg.on || d.tf !== '5m' || !d.times || !d.times.length) return;
   const T = d.times, n = T.length;
-  if (Date.now() / 1000 + 19800 - T[n - 1] > 900) return;             // last candle older than 15 min → market closed / stale feed
+  if (Date.now() / 1000 + 19800 - T[n - 1] > 900) return;
   let best = null;
   for (let k = 1; k <= Math.min(alertCfg.n, n); k++) {
-    const base = d.o[n - k];                                           // open of the first of the last k candles
+    const base = d.o[n - k];
     if (!base) continue;
     const pct = (d.c[n - 1] - base) / base * 100;
     if (!best || pct > best.pct) best = { pct, k };
@@ -1861,7 +2080,6 @@ function applyAlertInputs() {
 document.getElementById('alertPct').addEventListener('change', applyAlertInputs);
 document.getElementById('alertCandles').addEventListener('change', applyAlertInputs);
 
-// keep sort/filter fields + left pane in sync with every live fetch
 function updateEntryFlags(name, tf, d) {
   const q = d.quote;
   for (const e of (eventsByName[name] || [])) {
@@ -1876,19 +2094,16 @@ function updateEntryFlags(name, tf, d) {
   if (tf === '5m') checkAlert(name, d);
 }
 
-// ── Live fetching ────────────────────────────────────────────
-// ttl (seconds) = how old the server's cached data may be; null = server default (1 s)
-async function fetchLive(name, tf, full = false, ttl = null) {
+async function fetchLive(name, tf, full = false, ttl = null, src = null) {
   try {
-    const r = await fetch(`/api/live?symbol=${encodeURIComponent(name)}&tf=${tf}${full ? '&full=1' : ''}${ttl != null ? '&ttl=' + ttl : ''}`);
+    const r = await fetch(`/api/live?symbol=${encodeURIComponent(name)}&tf=${tf}${full ? '&full=1' : ''}${ttl != null ? '&ttl=' + ttl : ''}${src ? '&src=' + src : ''}`);
     return await r.json();
   } catch (err) { return { error: 'Request failed: ' + err }; }
 }
 
-// job = { name, tf, ids:[row ids] }  → one download, then every listed row is updated
-async function refreshJob(job, full = false, ttl = null) {
-  if (!fetchCfg[job.tf]) return false;                 // fetch toggle OFF -> never download
-  const d = await fetchLive(job.name, job.tf, full, ttl);
+async function refreshJob(job, full = false, ttl = null, src = null) {
+  if (!src && !fetchCfg[job.tf]) return false;        // an explicit "1D Fyers" click works even if the 1D toggle is OFF
+  const d = await fetchLive(job.name, job.tf, full, ttl, src);
   const stamp = hms();
   if (!d.error) { chartData[`${job.name}_${job.tf}`] = d; updateEntryFlags(job.name, job.tf, d); }
   for (const id of job.ids) {
@@ -1909,12 +2124,13 @@ async function refreshJob(job, full = false, ttl = null) {
 function collectJobs(list, opts = {}) {
   const jobs = new Map();
   for (const e of list) for (const tf of TF_LIST) {
-    if (isHidden(e.id)) continue;                              // hidden rows never run
+    if (isHidden(e.id)) continue;
     if (opts.onlyTf && tf !== opts.onlyTf) continue;
-    if (!fetchCfg[tf]) continue;                              // fetch toggle OFF for this timeframe
+    if (!opts.force && colHidden[tf]) continue;       // hidden column = not fetched
+    if (!opts.force && !fetchCfg[tf]) continue;
     if (opts.inViewOnly && !inView.has(e.id)) continue;
     if (opts.blankOnly && chartReg[`${e.id}_${tf}`]) continue;
-    if (opts.blankOrCached) { const rg = chartReg[`${e.id}_${tf}`]; if (rg && !rg.cached) continue; }   // blank OR only drawn from cache
+    if (opts.blankOrCached) { const rg = chartReg[`${e.id}_${tf}`]; if (rg && !rg.cached) continue; }
     const k = e.name + '|' + tf;
     if (!jobs.has(k)) jobs.set(k, { name: e.name, tf, ids: [] });
     jobs.get(k).ids.push(e.id);
@@ -1933,7 +2149,6 @@ async function runPool(items, limit, fn) {
   await Promise.all(workers);
 }
 
-// ── Live timer ───────────────────────────────────────────────
 let tickRunning = false, countdown = live.secs;
 
 function setLiveUI(state) {
@@ -1944,19 +2159,37 @@ function setLiveUI(state) {
   nt.textContent = !live.on ? 'paused' : (state === 'busy' ? 'fetching…' : `next in ${countdown}s`);
 }
 
+// after every refresh cycle: re-screen ALL stocks with the new data, then re-apply the active filter / sort
+let refilterRunning = false;
+async function afterTickRefilter() {
+  if (refilterRunning || !needsScreenView()) return;
+  if (!fetchCfg['5m'] && !fetchCfg['1d']) return;
+  refilterRunning = true;
+  try {
+    await rescreen(true);
+    updateShownQuotes();
+    reapplyIfChanged();
+  } finally { refilterRunning = false; }
+}
+
 async function liveTick() {
   if (tickRunning) return;
   tickRunning = true; setLiveUI('busy');
+  let didFetch = false;
   try {
     const jobs = collectJobs(shownEntries(), { inViewOnly: true });
     if (!jobs.length) {
-      setStatus(`⏸ Live tick ${hms()} · nothing fetched (${!fetchCfg['5m'] && !fetchCfg['1d'] ? 'both fetches are OFF' : 'no visible charts for the enabled timeframes'})`);
+      setStatus(`⏸ Live tick ${hms()} · nothing fetched (${(!fetchCfg['5m'] && !fetchCfg['1d']) ? 'both fetches are OFF' : 'no visible charts for the enabled timeframes'})`);
       return;
     }
     let ok = 0;
     await runPool(jobs, 6, async j => { if (await refreshJob(j)) ok++; });
+    didFetch = true;
     setStatus(`🟢 Live tick ${hms()} · ${ok}/${jobs.length} feeds updated · every ${live.secs}s`);
-  } finally { tickRunning = false; }
+  } finally {
+    tickRunning = false;
+    if (didFetch) afterTickRefilter();               // not awaited: the countdown keeps running
+  }
 }
 
 setInterval(async () => {
@@ -1986,7 +2219,6 @@ document.getElementById('refreshSecs').addEventListener('change', function () {
   setStatus(`Auto refresh set to every ${s}s`);
 });
 
-// ── Per chart / global manual refresh ────────────────────────
 async function refreshChart(id, tf, ev) {
   const e = entryMap[id];
   if (!e) return;
@@ -2008,7 +2240,7 @@ async function refreshVisible(force) {
   if (globalRefreshRunning) { setStatus('A global refresh is already running…'); return; }
   if (!force && window.event && window.event.shiftKey) force = true;
   const jobs = collectJobs(shownEntries());
-  if (!jobs.length) { setStatus('Nothing to refresh (no visible charts, or the timeframe fetch is OFF)'); return; }
+  if (!jobs.length) { setStatus('Nothing to refresh (no visible charts, or the timeframe fetch is OFF / column hidden)'); return; }
   globalRefreshRunning = true;
   const btnA = document.getElementById('btnRefreshAll'), btnB = document.getElementById('btnRedownloadAll');
   btnA.classList.add('loading'); btnB.classList.add('loading');
@@ -2019,7 +2251,7 @@ async function refreshVisible(force) {
       done++; setStatus(`${force ? 'Re-download' : 'Refresh'} ${done}/${jobs.length}…`);
     });
     setStatus(`${force ? 'Re-download' : 'Refresh'} done ✓ ${hms()} — ${ok}/${jobs.length} feeds ok`);
-    rescreen().then(() => { updateShownQuotes(); if (needsScreenView()) refreshView(false); });
+    rescreen().then(() => { updateShownQuotes(); if (needsScreenView()) reapplyIfChanged(); });
   } finally {
     btnA.classList.remove('loading'); btnB.classList.remove('loading');
     globalRefreshRunning = false;
@@ -2031,7 +2263,7 @@ async function renderBlankCharts() {
   btn.classList.add('loading');
   try {
     const jobs = collectJobs(shownEntries(), { blankOnly: true });
-    if (!jobs.length) { setStatus('No blank charts to render (a timeframe with fetch OFF is skipped) ✓'); return; }
+    if (!jobs.length) { setStatus('No blank charts to render (a timeframe with fetch OFF / column hidden is skipped) ✓'); return; }
     let done = 0, ok = 0;
     await runPool(jobs, 6, async j => {
       if (await refreshJob(j, true)) ok++;
@@ -2041,7 +2273,6 @@ async function renderBlankCharts() {
   } finally { btn.classList.remove('loading'); }
 }
 
-// ── Hide / show a whole stock row ────────────────────────────
 function rebuildRow(id) {
   const old = document.getElementById(`row-${id}`);
   if (!old) return;
@@ -2054,7 +2285,7 @@ function rebuildRow(id) {
   const f = fundMap[e.name];
   if (f) renderFundamentals(id, f);
   fitEventList(id); setActiveEvent(id, id);
-  if (!isHidden(id)) {                       // draw from cached data right away, the observer fetches anything missing
+  if (!isHidden(id)) {
     for (const tf of TF_LIST) {
       const d = chartData[`${e.name}_${tf}`];
       if (d && !d.error) { try { drawChart(id, tf, d); setStamp(id, tf, '', `🕒 ${d.server_time || hms()}`, 'Cached data'); } catch (err) {} }
@@ -2073,7 +2304,6 @@ function unhideAll() {
   refreshView(false);
 }
 
-// ── EMA boxes ────────────────────────────────────────────────
 function redrawAll() {
   for (const key of Object.keys(chartReg)) {
     const [idStr, tf] = key.split('_');
@@ -2084,23 +2314,35 @@ function redrawAll() {
 }
 
 function updateBoxLabels() {
-  const s = ` ${SRC_LABEL[boxEma.src]}`;          // always shows the source, e.g. "Above EMA 50 Low (5m)"
+  const s = ` ${SRC_LABEL[boxEma.src]}`;
   document.getElementById('optBox').textContent  = `Above EMA ${boxEma.len}${s} (5m)`;
   document.getElementById('optE200').textContent = 'Above 200 EMA (5m)';
   document.getElementById('optBoth').textContent = `Above 200 EMA + EMA ${boxEma.len}${s} (5m)`;
 }
 updateBoxLabels();
 
+// re-computes the "Above EMA" flag from the 5m data already in the browser (no download)
+function recomputeFlagsFromCache() {
+  for (const name of Object.keys(eventsByName)) {
+    const d = chartData[`${name}_5m`];
+    if (!d || d.error || !d.quote) continue;
+    const em = calcEMA(d[boxEma.src], boxEma.len); const last = em[em.length - 1];
+    const v = last != null ? d.quote.ltp > last : null;
+    for (const e of eventsByName[name]) e.above_box = v;
+  }
+}
+
 function applyBoxEma() {
   const el = document.getElementById('boxEmaLen');
   const len = Math.round(Number(el.value));
   if (!(len >= 1 && len <= 500)) { setStatus('EMA length must be between 1 and 500'); el.value = boxEma.len; return; }
   boxEma.len = len; boxEma.src = document.getElementById('boxEmaSrc').value;
-  try { localStorage.setItem('boxEma', JSON.stringify(boxEma)); } catch (err) {}
+  try { localStorage.setItem('boxEma2', JSON.stringify(boxEma)); } catch (err) {}
   updateBoxLabels();
   redrawAll();
-  setStatus(`EMA ${len} (${SRC_LABEL[boxEma.src]}) applied to ${Object.keys(chartReg).length} charts`);
-  rescreen().then(() => { updateShownQuotes(); if (filterMode === 'box' || filterMode === 'both') refreshView(false); });
+  recomputeFlagsFromCache();                         // uses saved data only - no download
+  setStatus(`EMA ${len} (${SRC_LABEL[boxEma.src]}) applied to ${Object.keys(chartReg).length} charts · filter uses saved data, full re-screen at the next refresh`);
+  if (filterMode === 'box' || filterMode === 'both') refreshView(false);
 }
 document.getElementById('boxEmaLen').addEventListener('change', applyBoxEma);
 document.getElementById('boxEmaLen').addEventListener('keydown', ev => { if (ev.key === 'Enter') applyBoxEma(); });
@@ -2112,7 +2354,7 @@ function applyCustomEma() {
   const len = Math.round(Number(lenEl.value));
   if (!(len >= 1 && len <= 500)) { setStatus('Custom EMA length must be between 1 and 500'); lenEl.value = customEma.len; return; }
   customEma.len = len; customEma.src = srcEl.value;
-  try { localStorage.setItem('customEma', JSON.stringify(customEma)); } catch (err) {}
+  try { localStorage.setItem('customEma2', JSON.stringify(customEma)); } catch (err) {}
   redrawAll();
   setStatus(`Custom EMA ${customEma.len} (${SRC_LABEL[customEma.src]}) applied to ${Object.keys(chartReg).length} charts`);
 }
@@ -2120,12 +2362,10 @@ document.getElementById('customEmaLen').addEventListener('change', applyCustomEm
 document.getElementById('customEmaLen').addEventListener('keydown', ev => { if (ev.key === 'Enter') applyCustomEma(); });
 document.getElementById('customEmaSrc').addEventListener('change', applyCustomEma);
 
-// ── Screening (price / % change / filters for ALL stocks, not just the drawn ones) ──
-// Server side this only needs the 5m feed. Results are reused for SCREEN_FRESH_MS so switching Filter / Sort is instant.
 async function loadScreen(force = false) {
   if (!fetchCfg['5m'] && !fetchCfg['1d']) { setStatus('Screening skipped: both fetches are OFF'); return; }
   const key = `${boxEma.len}|${boxEma.src}|${+fetchCfg['5m']}${+fetchCfg['1d']}`;
-  if (!force && screenDone && key === screenKey && Date.now() - screenAt < SCREEN_FRESH_MS) return;   // still fresh
+  if (!force && screenDone && key === screenKey && Date.now() - screenAt < SCREEN_FRESH_MS) return;
   if (screenPromise) return screenPromise;
   screenPromise = (async () => {
     setStatus('Screening: fetching live 5m prices for all stocks…');
@@ -2149,7 +2389,6 @@ async function rescreen(force = false) { if (screenPromise) await screenPromise;
 function updateShownQuotes() { shownEntries().forEach(e => updateQuoteDom(e.id, e)); }
 function needsScreenView() { return filterMode !== 'all' || sortMode === 'change_desc' || sortMode === 'price_asc'; }
 
-// ── Search + Filtering / sorting + pagination ──
 function parseSearch(text) {
   return (text || '').toLowerCase().split(/[,\s]+/).map(s => s.trim()).filter(Boolean);
 }
@@ -2175,40 +2414,26 @@ function sortComparator(ea, eb) {
   }
 }
 
-let fetchGen = 0;
-// fetch LIVE data for every chart currently shown (top rows first); a newer call cancels an older one.
-// Server data up to APPLY_TTL seconds old is reused, so a Filter / Sort does not download everything again.
-async function liveFetchShown() {
-  const jobs = collectJobs(shownEntries());
-  if (!jobs.length) return false;
-  const gen = ++fetchGen;
-  let done = 0, ok = 0;
-  setStatus(`Fetching live charts 0/${jobs.length}…`);
-  await runPool(jobs, 6, async j => {
-    if (gen !== fetchGen) return;
-    if (await refreshJob(j, false, APPLY_TTL)) ok++;
-    done++;
-    if (gen === fetchGen) setStatus(`Fetching live charts ${done}/${jobs.length}…`);
-  });
-  if (gen !== fetchGen) return false;
-  setStatus(`Live charts fetched ✓ ${hms()} — ${ok}/${jobs.length} feeds ok`);
-  return true;
-}
-
-// fetchLive = true -> (used by Filter / Sort) get live data for the whole result; if that changes who qualifies / the order, re-apply once
-function refreshView(scrollTop = true, fetchLive = false) {
+// Applies filter / sort / search to the data we already have. NOTHING is downloaded here.
+function refreshView(scrollTop = true) {
   viewList = UNIQUE.filter(passesFilters);
   viewList.sort(sortComparator);
   shownCount = Math.min(PAGE_SIZE, viewList.length);
   renderTable();
   if (scrollTop) window.scrollTo(0, 0);
-  if (!fetchLive) return;
-  liveFetchShown().then(fresh => {
-    if (!fresh || !needsScreenView()) return;
-    const nl = UNIQUE.filter(passesFilters).sort(sortComparator);
-    const a = nl.slice(0, shownCount).map(x => x.id).join(','), b = viewList.slice(0, shownCount).map(x => x.id).join(',');
-    if (a !== b) { refreshView(false, false); setStatus(`Live data changed the result - list updated ✓ ${hms()}`); }
-  });
+}
+
+// Used after each refresh cycle: rebuild the table only if the new data changed the result list / order
+function reapplyIfChanged() {
+  const nl = UNIQUE.filter(passesFilters).sort(sortComparator);
+  const cnt = Math.min(Math.max(shownCount, PAGE_SIZE), nl.length);
+  const a = nl.slice(0, cnt).map(x => x.id).join(',');
+  const b = viewList.slice(0, shownCount).map(x => x.id).join(',');
+  if (nl.length === viewList.length && a === b) return;
+  viewList = nl;
+  shownCount = cnt;
+  renderTable();
+  setStatus(`Refresh data changed the filtered list ✓ ${hms()} — ${viewList.length} charts`);
 }
 
 function renderTable() {
@@ -2241,13 +2466,13 @@ function appendRows(from, to) {
     const e = viewList[i], id = e.id;
     fitEventList(id);
     setActiveEvent(id, id);
-    if (!isHidden(id)) {                              // show what we already have instantly; the live fetch replaces it
+    if (!isHidden(id)) {
       for (const tf of TF_LIST) {
         const d = chartData[`${e.name}_${tf}`];
         if (d && !d.error) {
           try { drawChart(id, tf, d); const rg = chartReg[`${id}_${tf}`]; if (rg) rg.cached = true;
-                if (fetchCfg[tf]) setStamp(id, tf, 'off', `💾 ${d.server_time || hms()}`, 'Cached data - fetching live…');
-                else setStamp(id, tf, 'off', `⏸ ${d.server_time || hms()}`, 'Cached data - fetch is OFF'); } catch (err) {}
+                if (fetchCfg[tf]) setStamp(id, tf, 'off', `💾 ${d.server_time || hms()}`, 'Saved data - updates at the next refresh');
+                else setStamp(id, tf, 'off', `⏸ ${d.server_time || hms()}`, 'Saved data - fetch is OFF'); } catch (err) {}
         }
       }
     }
@@ -2285,7 +2510,6 @@ function updateStatusSummary() {
     : `Showing ${shownCount} of ${UNIQUE.length} charts`);
 }
 
-// ── Search box (debounced) ──
 const searchInput = document.getElementById('searchInput');
 const searchClear = document.getElementById('searchClear');
 let searchTimer = null;
@@ -2305,24 +2529,25 @@ searchInput.addEventListener('keydown', (ev) => {
 });
 searchClear.addEventListener('click', () => { searchInput.value = ''; applySearch(); searchInput.focus(); });
 
-document.getElementById('filterSelect').addEventListener('change', async function () {
+// Filter / Sort: applied instantly on the data we already have - no screening call, no chart download.
+// The next refresh cycle brings new data and re-applies the same filter / sort (see afterTickRefilter).
+document.getElementById('filterSelect').addEventListener('change', function () {
   filterMode = this.value;
-  if (filterMode !== 'all') await rescreen();          // reuses the screening if it is < 30 s old, so this is instant
-  refreshView(true, true);                             // + live fetch of every chart in the result (cached server data < 15 s is reused)
+  refreshView(true);
 });
-document.getElementById('sortSelect').addEventListener('change', async function () {
+document.getElementById('sortSelect').addEventListener('change', function () {
   sortMode = this.value;
-  if (sortMode === 'change_desc' || sortMode === 'price_asc') await rescreen();
-  refreshView(true, true);                             // + live fetch of every chart in the result (cached server data < 15 s is reused)
+  refreshView(true);
 });
 
-// ── Rows near the viewport get live updates; first time they appear they load immediately ──
+// A row scrolling into view only downloads charts that are still BLANK. Charts that already have saved data
+// keep it and are updated by the normal refresh cycle (so applying a filter never triggers a re-download).
 const rowObserver = new IntersectionObserver((items) => {
   for (const it of items) {
     const id = +it.target.dataset.id;
     if (it.isIntersecting) {
       inView.add(id);
-      const jobs = collectJobs([entryMap[id]], { blankOrCached: true });
+      const jobs = collectJobs([entryMap[id]], { blankOnly: true });
       if (jobs.length) runPool(jobs, 2, j => refreshJob(j));
     } else {
       inView.delete(id);
@@ -2333,8 +2558,10 @@ const rowObserver = new IntersectionObserver((items) => {
 window.addEventListener('DOMContentLoaded', async () => {
   setInfoW(infoW);
   setGapW(gapW);
-  syncHeader();
-  const sh = document.getElementById('stickyHead');            // keeps scroll-to-row offsets right when the bar wraps into more rows
+  applyColVis();
+  applyTopExtra();
+  applyRowH();
+  const sh = document.getElementById('stickyHead');
   const setHeadH = () => document.documentElement.style.setProperty('--head-h', sh.offsetHeight + 'px');
   setHeadH();
   if (window.ResizeObserver) new ResizeObserver(setHeadH).observe(sh);
@@ -2342,6 +2569,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   updateAlertUI();
   setLiveUI();
   updateFetchUI();
+  updateBoxLabels();
   await fetchAllFundamentals();
   refreshView(false);
   await loadScreen();
@@ -2352,12 +2580,10 @@ window.addEventListener('DOMContentLoaded', async () => {
 </body>
 </html>
 """
-
-# ── startup ───────────────────────────────────────────────────
 if __name__ == "__main__":
     print(f"✅ Loaded {len(STOCKS)} stocks")
     load_fundamentals_from_file()
-    print("ℹ️  LIVE mode: 5m charts use Fyers first (Yahoo fallback), 1D charts use Yahoo first (Fyers fallback). 5m is ON / 1D is OFF by default - use the Fetch toggles.")
+    print("ℹ️  LIVE mode: 5m charts use Fyers first (Yahoo fallback), 1D charts use Yahoo first (Fyers fallback). 5m and 1D are both ON by default - use the Fetch toggles. The '1D Fyers' button downloads 1D history once from Fyers.")
     _fyers_selftest()
 
     time.sleep(1)
